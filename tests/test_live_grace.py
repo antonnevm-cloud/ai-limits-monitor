@@ -33,6 +33,11 @@ def config(percent=79.0, start=None, end=None):
 
 
 def snapshot(provider, percent=10.0, source=None, updated_at=None):
+    observed = updated_at or dt.datetime.now(dt.timezone.utc)
+    if provider == "grok":
+        value = QuotaSnapshot(provider=provider, source=source or grok.SOURCE)
+        grok._fill_snapshot(value, (observed - dt.timedelta(days=1), observed + dt.timedelta(days=6), percent, observed))
+        return value
     return QuotaSnapshot(
         provider=provider, source=source or f"test:{provider}", updated_at=updated_at or dt.datetime.now(dt.timezone.utc), weekly=percent,
         windows=[QuotaWindow(id=f"{provider}:w", title="w", used_percent=percent, resets_at=NOW + dt.timedelta(days=3), window_minutes=10080)],
@@ -41,7 +46,8 @@ def snapshot(provider, percent=10.0, source=None, updated_at=None):
 
 
 @pytest.fixture(autouse=True)
-def clean_state():
+def clean_state(monkeypatch):
+    monkeypatch.setattr(grok, "read_usage_from_cli", lambda: None)
     model._LAST_LIVE.clear()
     model._LAST_REASON.clear()
     grok.reset_cli_cache()
@@ -151,8 +157,8 @@ def test_grok_cli_failure_and_old_log_names_both_reasons(monkeypatch, tmp_path):
                                "ctx": {"config": config(60.0, start)["config"]}}), encoding="utf-8")
     monkeypatch.setattr(grok, "log_path", lambda: log)
     result = grok.fetch_grok_quota(now=NOW)
-    assert result.has_data()
-    assert "устарела" in result.fallback_source and "Grok CLI не ответил: Grok CLI response timeout" in result.fallback_source
+    assert not result.has_data()
+    assert "устарела" in result.error and "Grok CLI response timeout" in result.error
 
 
 def test_grok_cli_failure_without_log_is_an_error_with_the_cli_reason(monkeypatch, tmp_path):
@@ -249,7 +255,7 @@ def fetcher(script):
     return fetch
 
 
-def test_short_failure_keeps_codex_and_grok_live(tmp_path, monkeypatch):
+def test_short_failure_keeps_codex_live_and_marks_grok_as_cached(tmp_path, monkeypatch):
     db = Database(tmp_path / "u.db")
     monkeypatch.setattr(model, "fetch_quota", fetcher({
         "codex": [snapshot("codex", 10), "Codex app-server response timeout", snapshot("codex", 11)],
@@ -258,11 +264,13 @@ def test_short_failure_keeps_codex_and_grok_live(tmp_path, monkeypatch):
     first = refresh_states(db, excluded_providers=("claude",))
     assert first["codex"].live and first["grok"].live
     second = refresh_states(db, excluded_providers=("claude",))
-    assert second["codex"].live and second["grok"].live
+    assert second["codex"].live and not second["grok"].live
+    assert second["grok"].snapshot.weekly == 20 and second["grok"].error == "Grok CLI response timeout"
     assert second["codex"].snapshot.weekly == 10 and "временно не отвечает" in second["codex"].error
     assert "Codex app-server response timeout" in second["codex"].error
     third = refresh_states(db, excluded_providers=("claude",))
     assert third["codex"].live and third["codex"].snapshot.weekly == 11 and third["codex"].error == ""
+    assert third["grok"].live and third["grok"].snapshot.weekly == 21 and third["grok"].error == ""
     db.close()
 
 
@@ -277,7 +285,7 @@ def test_long_failure_turns_codex_and_grok_into_cache(tmp_path, monkeypatch):
     model._LAST_LIVE["codex"] = (stamp - model.LIVE_FAILURE_GRACE - dt.timedelta(seconds=1), kept)
     states = refresh_states(db, excluded_providers=("claude",))
     assert not states["codex"].live and states["codex"].error == "нет ответа"
-    assert states["grok"].live
+    assert not states["grok"].live and states["grok"].snapshot.weekly == 20
     db.close()
 
 
@@ -289,14 +297,14 @@ def test_failure_at_start_without_previous_live_is_not_live(tmp_path, monkeypatc
     db.close()
 
 
-def test_stale_fallback_of_grok_inside_grace_keeps_the_last_live_value(tmp_path, monkeypatch):
+def test_stale_fallback_of_grok_keeps_the_newer_cache_value(tmp_path, monkeypatch):
     db = Database(tmp_path / "u.db")
-    stale = snapshot("grok", 5)
+    stale = snapshot("grok", 5, updated_at=dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1))
     stale.fallback_source = "Запись журнала Grok устарела"
     monkeypatch.setattr(model, "fetch_quota", fetcher({"grok": [snapshot("grok", 20), stale]}))
     refresh_states(db, excluded_providers=("claude",))
     states = refresh_states(db, excluded_providers=("claude",))
-    assert states["grok"].live and states["grok"].snapshot.weekly == 20
+    assert not states["grok"].live and states["grok"].snapshot.weekly == 20
     db.close()
 
 
@@ -346,17 +354,14 @@ def test_fallback_status_is_not_claude_specific_for_other_agents(tmp_path, monke
     db.close()
 
 
-def test_grace_counts_from_the_age_of_the_data_not_from_the_poll(tmp_path, monkeypatch):
-    """Свежая запись журнала Grok (14 минут назад) не должна давать еще 15 минут сверху."""
+def test_grok_cache_expires_by_observation_age_at_startup_and_during_failure(tmp_path, monkeypatch):
     db = Database(tmp_path / "u.db")
-    old = snapshot("grok", 20, updated_at=dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=14))
-    monkeypatch.setattr(model, "fetch_quota", fetcher({"grok": [old, "нет ответа"]}))
-    refresh_states(db, excluded_providers=("claude",))
-    assert refresh_states(db, excluded_providers=("claude",))["grok"].live
-    stamp, kept = model._LAST_LIVE["grok"]
-    assert stamp == old.updated_at
-    model._LAST_LIVE["grok"] = (stamp - dt.timedelta(minutes=2), kept)
-    assert not refresh_states(db, excluded_providers=("claude",))["grok"].live
+    old = snapshot("grok", 84, updated_at=dt.datetime.now(dt.timezone.utc) - grok.LIVE_MAX_AGE - dt.timedelta(seconds=1))
+    assert db.record_quota(old)
+    assert not model.cached_states(db)["grok"].snapshot.has_data()
+    monkeypatch.setattr(model, "fetch_quota", fetcher({"grok": ["нет ответа"]}))
+    state = refresh_states(db, excluded_providers=("claude",))["grok"]
+    assert not state.live and not state.snapshot.has_data() and state.error == "нет ответа"
     db.close()
 
 

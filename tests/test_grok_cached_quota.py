@@ -38,15 +38,13 @@ def test_expired_grok_weekly_cache_is_rejected(tmp_path):
     db.close()
 
 
-def test_current_week_grok_cache_preserved_without_wrong_reset(tmp_path):
+def test_current_week_grok_cache_without_observation_is_not_shown(tmp_path):
     db = Database(tmp_path / "quota.db")
     reset = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=6)
     record(db, "grok:local-billing-log", reset)
     current = cached_snapshot(db, "grok")
-    assert current.has_data()
-    assert current.weekly == 17
-    assert current.weekly_resets_at == reset
-    assert current.updated_at is None
+    assert not current.has_data()
+    assert "Нет свежего измерения" in current.error
     db.close()
 
 
@@ -59,5 +57,6 @@ def test_cached_grok_uses_observation_time_not_database_write_time(tmp_path):
                               QuotaWindow("grok:weekly", "Grok", 17, resets_at=reset,
                                           window_minutes=10080, details={"observed_at": observed.isoformat()})])
     db.record_quota(value)
-    assert cached_snapshot(db, "grok").updated_at == observed
+    assert not cached_snapshot(db, "grok").has_data()
+    assert db.latest_quota_rows("grok")[0] is not None
     db.close()

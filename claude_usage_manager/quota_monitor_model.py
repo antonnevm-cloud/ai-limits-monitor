@@ -12,17 +12,16 @@ from .quota import fetch_quota
 from .provider_settings import provider_config_key, provider_enabled
 from .claude_local import SOURCE as CLAUDE_LOCAL_SOURCE, MAX_AGE as CLAUDE_MAX_AGE, read_manual_resets
 from .claude_desktop import read_best_local_claude_quota
+from .grok_provider import grok_observation_is_fresh
 from .utils import get_logger, now_local, parse_iso
 
 PROVIDERS = ("claude", "codex", "grok", "antigravity")
 PROVIDER_LABELS = {"claude":"Claude","codex":"Codex","grok":"Grok","antigravity":"Antigravity"}
 AG_MODES = ("auto_today", "last_used", "fixed", "most_consumed")
 AG_FIXED_GROUP_SETTING = "monitor_ag_fixed_group"
-# Codex и Grok отвечают не на каждый запрос (процесс не успел подняться, сеть моргнула):
-# короткий сбой не должен переключать точку с зеленой на желтую. Последние живые данные
-# остаются живыми это время, потом показывается кэш.
+# При коротком сбое Codex последнее измерение временно сохраняет статус онлайн.
 LIVE_FAILURE_GRACE = dt.timedelta(minutes=15)
-GRACE_PROVIDERS = ("codex", "grok")
+GRACE_PROVIDERS = ("codex",)
 _LAST_LIVE: dict[str, tuple[dt.datetime, QuotaSnapshot]] = {}
 _LAST_REASON: dict[str, str] = {}
 _PROFILE_KEYS: dict[str, str] = {}
@@ -426,16 +425,19 @@ def cached_snapshot(db: Database, provider: str) -> QuotaSnapshot:
         now = dt.datetime.now(dt.timezone.utc)
         weekly = q.main_window()
         reset = weekly.resets_at if weekly is not None else None
-        # Never resurrect old Cursor/Grok or expired weekly periods from SQLite.
+        observed = parse_iso(weekly.details.get("observed_at")) if weekly is not None else None
         if (q.source != default_source or weekly is None or weekly.id != "grok:weekly"
                 or weekly.window_minutes != 10080 or reset is None
                 or not (now < reset <= now + dt.timedelta(days=8))):
             return QuotaSnapshot(provider="grok", source=default_source,
                                  error="Нет актуального недельного лимита Grok")
+        if not grok_observation_is_fresh(observed, now):
+            return QuotaSnapshot(provider="grok", source=default_source,
+                                 error="Нет свежего измерения недельного лимита Grok")
         q.windows = [weekly]
         q.weekly = weekly.used_percent
         q.weekly_resets_at = weekly.resets_at
-        q.updated_at = parse_iso(weekly.details.get("observed_at"))
+        q.updated_at = observed
     if provider == "claude":
         now = dt.datetime.now(dt.timezone.utc)
         q.manual_resets = read_manual_resets(db, now=now)
@@ -526,7 +528,7 @@ def cached_states(db: Database) -> dict[str,ProviderState]:
 
 
 def _kept_live(provider: str, reason: str) -> ProviderState | None:
-    """Последние живые данные Codex/Grok, пока сбой короче LIVE_FAILURE_GRACE."""
+    """Последние живые данные Codex, пока сбой короче LIVE_FAILURE_GRACE."""
     kept = _LAST_LIVE.get(provider) if provider in GRACE_PROVIDERS else None
     if kept is None:
         return None

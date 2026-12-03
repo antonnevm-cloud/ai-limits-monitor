@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from dataclasses import replace
 
+from .grok_provider import grok_observation_is_fresh
 from .local_api import DEFAULT_PORT, profile_api_path
 from .models import QuotaWindow
 from .quota_monitor_model import MonitorData, build_compact_rows, build_rows, cached_states
@@ -68,7 +69,10 @@ def _grok_from_backend(state, provider_data):
             or not math.isfinite(used) or not 0 <= used <= 100
             or reset is None or observed is None or reset.tzinfo is None or observed.tzinfo is None
             or not now < reset <= now + dt.timedelta(days=8)
-            or observed > now + dt.timedelta(minutes=2) or observed >= reset):
+            or not grok_observation_is_fresh(observed, now) or observed >= reset):
+        return
+    cached_observed = state.snapshot.updated_at
+    if cached_observed is not None and cached_observed > observed:
         return
     window = QuotaWindow(id="grok:weekly", title=str(value.get("title") or "Grok"),
                          used_percent=used, resets_at=reset, window_minutes=10080,
@@ -78,6 +82,10 @@ def _grok_from_backend(state, provider_data):
     state.snapshot = replace(state.snapshot, source=provider_data["source"], windows=[window],
                              main_window_id=window.id, weekly=used, weekly_resets_at=reset,
                              updated_at=observed, fallback_source=fallback)
+    degraded = provider_data.get("degraded") is True
+    state.live = provider_data.get("source_state") == "live" and not degraded
+    if degraded:
+        state.error = "Сборщик временно не получает новые данные Grok."
 
 
 def read_monitor_data(db, *, base_url=f"http://127.0.0.1:{DEFAULT_PORT}"):
@@ -98,6 +106,7 @@ def read_monitor_data(db, *, base_url=f"http://127.0.0.1:{DEFAULT_PORT}"):
             continue
         if provider == "grok":
             _grok_from_backend(state, provider_data)
+            continue
         source = provider_data.get("source_state")
         # Do not mark a newer local Desktop observation as network-live just
         # because the backend independently saw an older Claude Code sample.

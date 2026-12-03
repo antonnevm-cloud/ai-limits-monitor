@@ -253,7 +253,14 @@ def test_antigravity_most_consumed_selection(tmp_path):
     db.close()
 
 def test_cached_snapshot_survives_outage(tmp_path):
-    db=Database(tmp_path/"q.db");q=snap("grok",[QuotaWindow("grok:weekly","Grok · общий недельный лимит",20,resets_at=dt.datetime.now(dt.timezone.utc)+dt.timedelta(days=3),window_minutes=10080,role="group")],"grok:weekly","Grok Build");q.source="grok:local-billing-log";assert db.record_quota(q)
+    db = Database(tmp_path / "q.db")
+    observed = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
+    window = QuotaWindow("grok:weekly", "Grok · общий недельный лимит", 20,
+                         resets_at=observed + dt.timedelta(days=3), window_minutes=10080,
+                         role="group", details={"observed_at": observed.isoformat()})
+    q = snap("grok", [window], "grok:weekly", "Grok Build")
+    q.source = "grok:local-billing-log"
+    assert db.record_quota(q)
     state=cached_states(db)["grok"]
     assert not state.live and state.snapshot.has_data()
     assert build_rows({"grok":state})["grok"][0].long.remaining==80

@@ -42,7 +42,8 @@ def kill_process_tree(process: subprocess.Popen) -> None:
         pass
 
 
-def run_hidden(command: Sequence[str] | str, **kwargs: Any) -> subprocess.CompletedProcess:
+def run_hidden(command: Sequence[str] | str, *, track_for_shutdown: bool = False,
+               **kwargs: Any) -> subprocess.CompletedProcess:
     """subprocess.run с полностью скрытым окном на Windows и жестким сроком ожидания.
 
     По сроку снимается все дерево процессов. Если каналы все равно не закрылись,
@@ -61,6 +62,8 @@ def run_hidden(command: Sequence[str] | str, **kwargs: Any) -> subprocess.Comple
     if data is not None:
         kwargs["stdin"] = subprocess.PIPE
     process = subprocess.Popen(command, **kwargs)
+    if track_for_shutdown:
+        track_child(process)
     try:
         stdout, stderr = process.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -73,6 +76,9 @@ def run_hidden(command: Sequence[str] | str, **kwargs: Any) -> subprocess.Comple
     except BaseException:
         kill_process_tree(process)
         raise
+    finally:
+        if track_for_shutdown:
+            forget_child(process)
     result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
     if check:
         result.check_returncode()

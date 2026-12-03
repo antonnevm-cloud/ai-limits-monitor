@@ -126,15 +126,18 @@ def test_slow_provider_does_not_delay_other_provider_updates(tmp_path):
 def test_widget_uses_grok_backend_observation_instead_of_older_database(tmp_path):
     now = dt.datetime.now(dt.timezone.utc)
     reset = now + dt.timedelta(days=4)
+    cached_observed = now - dt.timedelta(minutes=5)
     db = Database(tmp_path / "quota.db")
     old = QuotaSnapshot(provider="grok", source="grok:local-billing-log", weekly=5,
                         main_window_id="grok:weekly", windows=[
-                            QuotaWindow("grok:weekly", "Grok", 5, resets_at=reset, window_minutes=10080)])
+                            QuotaWindow("grok:weekly", "Grok", 5, resets_at=reset, window_minutes=10080,
+                                        details={"observed_at": cached_observed.isoformat()})])
     db.record_quota(old)
     newest = QuotaSnapshot(provider="grok", source=old.source, weekly=13,
                            updated_at=now, main_window_id="grok:weekly", windows=[
                                QuotaWindow("grok:weekly", "Grok", 13, resets_at=reset, window_minutes=10080)])
-    server = LocalApiServer(lambda: {"grok": ProviderState("grok", newest, True, "")}, port=0)
+    backend_state = ProviderState("grok", newest, True)
+    server = LocalApiServer(lambda: {"grok": backend_state}, port=0)
     server.start()
     try:
         data, connected = read_monitor_data(db, base_url=server.base_url)
@@ -142,6 +145,17 @@ def test_widget_uses_grok_backend_observation_instead_of_older_database(tmp_path
         assert data.states["grok"].snapshot.weekly == 13
         assert data.states["grok"].snapshot.updated_at == now
         assert data.states["grok"].live
+
+        backend_state.error = "Сборщик не получил новые данные"
+        data, _ = read_monitor_data(db, base_url=server.base_url)
+        assert data.states["grok"].snapshot.weekly == 13
+        assert not data.states["grok"].live
+
+        newest.updated_at = now - dt.timedelta(hours=1)
+        data, _ = read_monitor_data(db, base_url=server.base_url)
+        assert data.states["grok"].snapshot.weekly == 5
+        assert data.states["grok"].snapshot.updated_at == cached_observed
+        assert not data.states["grok"].live
     finally:
         server.stop()
         db.close()

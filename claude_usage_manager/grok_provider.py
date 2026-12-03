@@ -1,14 +1,8 @@
 """Weekly Grok Build quota from the official Grok CLI.
 
-Primary source: the user's own authenticated `grok agent stdio` process, asked
-only for its billing config over the Agent Client Protocol (`initialize`, then
-`_x.ai/billing`). No prompt is sent, no model is called; the CLI itself talks to
-xAI with its own login, this module never reads credentials or calls any
-endpoint. The same method is the first source of the CodexBar Grok provider.
-
-Fallback: the Grok diagnostic log `unified.jsonl`, where the CLI writes the same
-billing config only at start-up and after each finished answer. While Grok is
-idle that record grows old, so it is only trusted for 20 minutes.
+Основной источник - `grok usage --json`. Для клиентов без команды `usage`
+используется `_x.ai/billing` через `grok agent stdio`. Запасной источник -
+свежая запись о недельной квоте в локальном журнале `unified.jsonl`.
 
 SOURCE keeps its historical name so the stored history stays one series.
 """
@@ -25,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import QuotaSnapshot, QuotaWindow
-from .process_utils import forget_child, kill_process_tree, track_child
+from .process_utils import forget_child, kill_process_tree, run_hidden, track_child
 from .provider_settings import provider_config_key, provider_environment, provider_executable, provider_profile
 
 SOURCE = "grok:local-billing-log"
@@ -34,6 +28,7 @@ MAX_TAIL_BYTES = 2_097_152
 LIVE_MAX_AGE = dt.timedelta(minutes=20)
 CLI_INIT_TIMEOUT = 5.0
 CLI_BILLING_TIMEOUT = 4.0
+CLI_USAGE_TIMEOUT = CLI_INIT_TIMEOUT + CLI_BILLING_TIMEOUT
 CLI_CACHE_SECONDS = 150.0
 CLI_FAILURE_SECONDS = 120.0
 CLI_INVALID_RETRY_SECONDS = 20.0
@@ -45,6 +40,11 @@ _CLI_CACHE: dict[str, Any] = {}
 
 def log_path() -> Path:
     return provider_profile("grok") / "logs" / "unified.jsonl"
+
+
+def grok_observation_is_fresh(observed: dt.datetime | None, now: dt.datetime) -> bool:
+    return (observed is not None and observed.tzinfo is not None
+            and now - LIVE_MAX_AGE <= observed <= now + dt.timedelta(minutes=2))
 
 
 def _timestamp(value: Any) -> dt.datetime | None:
@@ -150,6 +150,42 @@ def grok_cli() -> Path | None:
     return provider_executable("grok")
 
 
+def read_usage_from_cli() -> dict[str, Any] | None:
+    """Привести штатный ответ о квоте к формату общего разбора. None - команды нет."""
+    executable = grok_cli()
+    if executable is None:
+        raise RuntimeError("Grok CLI не найден")
+    result = run_hidden(
+        [str(executable), "usage", "--json"], stdin=subprocess.DEVNULL,
+        capture_output=True, encoding="utf-8", errors="replace",
+        timeout=CLI_USAGE_TIMEOUT, env=provider_environment("grok"), track_for_shutdown=True,
+    )
+    if result.returncode:
+        first_line = next(iter(result.stderr.lower().splitlines()), "")
+        if first_line.startswith(("error: unrecognized subcommand 'usage'", 'error: unknown command "usage"')):
+            return None
+        raise RuntimeError(f"Grok Build не смог получить лимит (код {result.returncode})")
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("Grok Build вернул неверный формат данных о лимите") from None
+    if not isinstance(payload, dict) or payload.get("status") != "ok" or payload.get("period") != "weekly":
+        raise ValueError("Grok Build не сообщил данные недельного лимита")
+    reset = _timestamp(payload.get("resetsAt"))
+    if reset is None:
+        raise ValueError("Grok Build не сообщил время сброса недельного лимита")
+    try:
+        start = reset - dt.timedelta(days=7)
+    except OverflowError:
+        raise ValueError("Grok Build вернул неверное время сброса недельного лимита") from None
+    return {"config": {
+        "isUnifiedBillingUser": True,
+        "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY",
+                          "start": start.isoformat(), "end": reset.isoformat()},
+        "creditUsagePercent": payload.get("usedPercent"),
+    }}
+
+
 def _cli_reader(stream: Any, messages: "queue.Queue[dict[str, Any] | None]") -> None:
     try:
         for line in stream:
@@ -253,7 +289,9 @@ def _billing_cached(now: dt.datetime) -> tuple[dict[str, Any], dt.datetime]:
         retry_seconds = CLI_CACHE_SECONDS
         incomplete_streak = 0
         try:
-            value = read_billing_from_cli()
+            value = read_usage_from_cli()
+            if value is None:
+                value = read_billing_from_cli()
             observed = now
             if parse_billing_config(value.get("config"), observed, observed) is None:
                 config = value.get("config")
@@ -335,10 +373,11 @@ def fetch_grok_quota(path: Path | None = None, now: dt.datetime | None = None) -
     if latest is None:
         snapshot.error = cli_error or "Нет актуального недельного лимита Grok Build в локальном журнале"
         return snapshot
-    _fill_snapshot(snapshot, latest)
     observed = latest[3]
-    if current - observed > LIVE_MAX_AGE:
-        snapshot.fallback_source = f"Запись журнала Grok устарела (от {observed.astimezone().strftime('%d.%m %H:%M')})"
+    if not grok_observation_is_fresh(observed, current):
+        snapshot.error = f"Запись журнала Grok устарела (от {observed.astimezone().strftime('%d.%m %H:%M')})"
         if cli_error:
-            snapshot.fallback_source += f"; Grok CLI не ответил: {cli_error}"
+            snapshot.error += f". Причина сбоя опроса: {cli_error}"
+        return snapshot
+    _fill_snapshot(snapshot, latest)
     return snapshot
