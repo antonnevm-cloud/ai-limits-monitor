@@ -1,0 +1,275 @@
+"""Opt-in passive collection inside the existing monitor lifecycle.
+
+No new network listeners, services or background provider requests. Separate
+database, single writer, bounded retention and stable read-only reports.
+"""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import threading
+import time
+
+from .network_diagnostics import AGENTS, _verify_db, collect
+from .network_incidents import CORRELATION_SECONDS, correlate, incident_report
+
+CONFIG_NAME = "network-monitor.json"
+DB_NAME = "network-history.sqlite3"
+DEFAULT_INTERVAL = 30
+RAW_DAYS = 30
+HOURLY_DAYS = 365
+INCIDENT_REFRESH_SECONDS = 300
+
+
+def read_config(folder: Path) -> dict:
+    try:
+        value = json.loads((folder / CONFIG_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        value = None
+    if not isinstance(value, dict):
+        value = {}
+    interval = value.get("interval_seconds", DEFAULT_INTERVAL)
+    if type(interval) is not int or not 15 <= interval <= 300:
+        interval = DEFAULT_INTERVAL
+    return {"enabled": value.get("enabled") is True, "interval_seconds": interval}
+
+
+def write_config(folder: Path, enabled: bool) -> None:
+    # Only invoked explicitly from the UI. Do not rewrite unrelated settings.
+    folder.mkdir(parents=True, exist_ok=True)
+    value = read_config(folder)
+    value["enabled"] = bool(enabled)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=".network-monitor-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, folder / CONFIG_NAME)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _iso(stamp: datetime) -> str:
+    return stamp.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _initialize_history(conn: sqlite3.Connection) -> None:
+    _verify_db(conn, create=True)
+    conn.execute("CREATE INDEX IF NOT EXISTS network_samples_time ON samples(observed_at)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS network_hourly (
+        hour TEXT NOT NULL, agent TEXT NOT NULL, family TEXT NOT NULL,
+        samples INTEGER NOT NULL, known INTEGER NOT NULL, partial INTEGER NOT NULL,
+        established_sum INTEGER NOT NULL, established_min INTEGER, established_max INTEGER,
+        PRIMARY KEY(hour,agent,family))""")
+    # Only derived evidence; exact source, UTC timestamp and fixed category, never raw log text.
+    conn.execute("""CREATE TABLE IF NOT EXISTS network_incidents (
+        observed_at TEXT NOT NULL, agent TEXT NOT NULL, source TEXT NOT NULL,
+        severity TEXT NOT NULL, category TEXT NOT NULL, occurrences INTEGER NOT NULL,
+        PRIMARY KEY(observed_at,agent,source,severity,category))""")
+    conn.commit()
+
+
+def store_retained(folder: Path, sample: dict, *, now: datetime | None = None) -> None:
+    stamp = datetime.fromisoformat(sample["observed_at"]).astimezone(timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    hour = stamp.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    with closing(sqlite3.connect(folder / DB_NAME, timeout=3)) as conn:
+        _initialize_history(conn)
+        with conn:
+            conn.execute("INSERT INTO samples(observed_at,status,payload) VALUES (?,?,?)",
+                         (sample["observed_at"], sample["status"], json.dumps(sample)))
+            for agent in AGENTS:
+                for family in ("ipv4", "ipv6"):
+                    data = sample["agents"][agent][family]
+                    count = data["states"].get("established", 0) if data is not None else None
+                    known = int(count is not None)
+                    conn.execute("""
+                        INSERT INTO network_hourly VALUES (?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(hour,agent,family) DO UPDATE SET
+                        samples=samples+1, known=known+excluded.known,
+                        partial=partial+excluded.partial,
+                        established_sum=established_sum+excluded.established_sum,
+                        established_min=CASE
+                          WHEN excluded.established_min IS NULL THEN established_min
+                          WHEN established_min IS NULL THEN excluded.established_min
+                          ELSE min(established_min,excluded.established_min) END,
+                        established_max=CASE
+                          WHEN excluded.established_max IS NULL THEN established_max
+                          WHEN established_max IS NULL THEN excluded.established_max
+                          ELSE max(established_max,excluded.established_max) END
+                        """, (hour, agent, family, 1, known, int(sample["status"] != "ok"),
+                              count if count is not None else 0, count, count))
+            conn.execute("DELETE FROM samples WHERE observed_at < ?", (_iso(now - timedelta(days=RAW_DAYS)),))
+            conn.execute("DELETE FROM network_hourly WHERE hour < ?",
+                         ((now - timedelta(days=HOURLY_DAYS)).isoformat(timespec="seconds"),))
+            conn.execute("DELETE FROM network_incidents WHERE observed_at < ?",
+                         (_iso(now - timedelta(days=RAW_DAYS)),))
+
+
+def retain_incidents(folder: Path, evidence: dict) -> None:
+    from collections import Counter
+    # Repeated overlapping scans should not increment duplicate events.
+    counts = Counter((e["observed_at"], e["agent"], e["source"], e["severity"], e["category"])
+                     for e in evidence["incidents"])
+    with closing(sqlite3.connect(folder / DB_NAME, timeout=3)) as conn:
+        _initialize_history(conn)
+        with conn:
+            conn.executemany("""INSERT INTO network_incidents VALUES (?,?,?,?,?,?)
+                ON CONFLICT(observed_at,agent,source,severity,category) DO UPDATE SET
+                occurrences=max(occurrences,excluded.occurrences)""",
+                [(*key, count) for key, count in counts.items()])
+
+
+@contextmanager
+def _writer_lock(folder: Path):
+    # OS releases this lock if the process dies. A persistent empty lock file is harmless.
+    if sys.platform != "win32":
+        yield False
+        return
+    import msvcrt
+    with (folder / "network-writer.lock").open("a+b") as f:
+        f.seek(0, 2)
+        if f.tell() == 0:
+            f.write(b"\0")
+            f.flush()
+        f.seek(0)
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
+            now: datetime | None = None) -> dict:
+    """Read bounded aggregated history. No scanning source logs and no writes."""
+    if not 1 <= hours <= 168 or not 1 <= incident_limit <= 200:
+        raise ValueError("invalid network history limits")
+    config = read_config(folder)
+    path = folder / DB_NAME
+    result = {"schema_version": 1, **config, "status": "disabled" if not config["enabled"] else "waiting",
+              "latest": None, "samples": 0, "hourly": [], "incidents": [],
+              "incident_scan": None, "interpretation": "TCP observations, not provider availability"}
+    if not path.is_file():
+        return result
+    now = now or datetime.now(timezone.utc)
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+            _verify_db(conn, create=False)
+            row = conn.execute("SELECT payload FROM samples ORDER BY id DESC LIMIT 1").fetchone()
+            result["latest"] = json.loads(row[0]) if row else None
+            since = _iso(now - timedelta(hours=hours))
+            result["samples"] = conn.execute("SELECT count(*) FROM samples WHERE observed_at>=?",
+                                             (since,)).fetchone()[0]
+            conn.row_factory = sqlite3.Row
+            result["hourly"] = [dict(r) for r in conn.execute(
+                "SELECT * FROM network_hourly WHERE hour>=? ORDER BY hour,agent,family",
+                ((now - timedelta(hours=hours)).replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds"),))]
+            result["incidents"] = [dict(r) for r in conn.execute(
+                "SELECT * FROM network_incidents WHERE observed_at>=? ORDER BY observed_at DESC LIMIT ?",
+                (since, incident_limit))]
+            # Associate only nearby observations, not entire days of snapshots.
+            for index, event in enumerate(result["incidents"]):
+                when = datetime.fromisoformat(event["observed_at"])
+                nearby = []
+                for sql, bounds in (
+                    ("SELECT payload FROM samples WHERE observed_at>=? AND observed_at<? ORDER BY observed_at DESC LIMIT 1",
+                     (_iso(when-timedelta(seconds=CORRELATION_SECONDS)), _iso(when))),
+                    ("SELECT payload FROM samples WHERE observed_at>=? AND observed_at<=? ORDER BY observed_at LIMIT 1",
+                     (_iso(when), _iso(when+timedelta(seconds=CORRELATION_SECONDS)))),
+                ):
+                    observation = conn.execute(sql, bounds).fetchone()
+                    if observation is not None:
+                        nearby.append(json.loads(observation[0]))
+                result["incidents"][index] = correlate([event], nearby)[0]
+            # Last scan status is written independently; no raw text/paths.
+            try:
+                raw = (folder / "network-incidents-status.json").read_text(encoding="utf-8")
+                value = json.loads(raw)
+                if isinstance(value, dict):
+                    result["incident_scan"] = value
+            except (OSError, ValueError):
+                pass
+    except (OSError, sqlite3.Error, ValueError):
+        result["status"] = "read_error"
+        return result
+    if config["enabled"] and result["latest"]:
+        age = (now - datetime.fromisoformat(result["latest"]["observed_at"])).total_seconds()
+        result["status"] = "collecting" if 0 <= age <= max(90, config["interval_seconds"] * 3) else "stale"
+    return result
+
+
+class NetworkCollector:
+    """Optional worker, managed by BackendService; only one writer per data folder."""
+    def __init__(self, folder: Path, *, sample_fn=collect, incident_fn=incident_report):
+        self.folder = folder
+        self._sample_fn = sample_fn
+        self._incident_fn = incident_fn
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+        self._last_error = None
+        self._closed = False
+
+    def start(self) -> None:
+        if sys.platform != "win32" or not read_config(self.folder)["enabled"]:
+            return
+        with self._lock:
+            if self._closed or (self._thread is not None and self._thread.is_alive()):
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="ai-limits-network", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._stop.set()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3)
+
+    def _run(self) -> None:
+        try:
+            with _writer_lock(self.folder) as acquired:
+                if not acquired:
+                    return
+                next_incidents = 0.0
+                while not self._stop.is_set():
+                    config = read_config(self.folder)
+                    if not config["enabled"]:
+                        return
+                    try:
+                        sample = self._sample_fn()
+                        store_retained(self.folder, sample)
+                        if time.monotonic() >= next_incidents:
+                            next_incidents = time.monotonic() + INCIDENT_REFRESH_SECONDS
+                            # Scan only the latest hour; overlap covers restarts and pauses.
+                            evidence = self._incident_fn(hours=1, db=self.folder / DB_NAME, limit=200)
+                            retain_incidents(self.folder, evidence)
+                            status = {key: evidence[key] for key in
+                                      ("since", "until", "coverage", "matched_events", "details_truncated")}
+                            # The same lock ensures only this process writes the fixed temp file.
+                            tmp = self.folder / "network-incidents-status.tmp"
+                            tmp.write_text(json.dumps(status), encoding="utf-8")
+                            os.replace(tmp, self.folder / "network-incidents-status.json")
+                        self._last_error = None
+                    except Exception as exc:
+                        # Keep safe type only; never dump exception bodies from source logs.
+                        self._last_error = type(exc).__name__
+                    self._stop.wait(config["interval_seconds"])
+        except OSError as exc:
+            self._last_error = type(exc).__name__

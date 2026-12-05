@@ -20,7 +20,7 @@ from .quota_monitor_detailed import MonitorWindow as DetailedLimitsWindow
 from .quota_monitor_detailed import STYLE as DETAILED_STYLE
 from .quota_monitor_model import MonitorData, build_compact_rows, build_rows
 from .qt_theme import build_stylesheet
-from .utils import database_path, get_logger, now_local, setup_logging
+from .utils import data_dir, database_path, get_logger, now_local, setup_logging
 from .windows_ui import enable_per_monitor_dpi_awareness
 from .widget_ipc import bring_to_front, open_show_event, request_show, show_requested
 
@@ -60,6 +60,7 @@ class UnifiedMonitorWindow(MonitorWindow):
         self._polling = auto_refresh
         self._analytics_window: IntegratedAnalyticsWindow | None = None
         self._limits_window: DetailedLimitsWindow | None = None
+        self._network_window = None
         self._limits_render_key = None
         self._shutdown_poll_scheduled = False
         self._refresh_requested = False
@@ -117,6 +118,19 @@ class UnifiedMonitorWindow(MonitorWindow):
             menu.insertAction(analytics_action, limits_action)
         else:
             menu.addAction(limits_action)
+        if sys.platform == 'win32':
+            network_action = QAction('Сеть', self)
+            network_action.triggered.connect(self.open_network)
+            menu.addAction(network_action)
+
+    def open_network(self):
+        from .network_dialog import NetworkDialog
+        if self._network_window is None:
+            self._network_window = NetworkDialog(data_dir(), self)
+            apply_windows_dark_frame(self._network_window)
+        self._network_window.showNormal()
+        self._network_window.raise_()
+        self._network_window.activateWindow()
 
     def open_detail(self) -> None:
         """Open full usage analytics (threads, projects, tokens and models)."""
@@ -200,6 +214,8 @@ class UnifiedMonitorWindow(MonitorWindow):
         if (self.worker is not None or self._cache_worker is not None
                 or self._usage_worker is not None or self._forecast_workers):
             return True
+        if self._network_window is not None and self._network_window.has_active_workers():
+            return True
         for window in (self._analytics_window, self._limits_window):
             if window is None:
                 continue
@@ -229,6 +245,8 @@ class UnifiedMonitorWindow(MonitorWindow):
         self._finish_quit()
 
     def quit_monitor(self) -> None:
+        if self._network_window is not None:
+            self._network_window.close()
         if self._limits_window is not None:
             self._limits_window.close()
         if self._analytics_window is not None:

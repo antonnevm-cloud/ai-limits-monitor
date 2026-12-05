@@ -156,6 +156,7 @@ class LocalApiServer:
         host: str = LOOPBACK_HOST,
         port: int = DEFAULT_PORT,
         health_details: Mapping[str, Any] | None = None,
+        network: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         if host != LOOPBACK_HOST:
             raise ValueError("Local API may bind only to 127.0.0.1")
@@ -164,6 +165,7 @@ class LocalApiServer:
         self._host = host
         self._port = int(port)
         self._health_details = dict(health_details or {})
+        self._network = network
         self._server: _ApiServer | None = None
         self._thread: threading.Thread | None = None
         self._refresh_lock = threading.Lock()
@@ -232,6 +234,9 @@ class LocalApiServer:
                         "status": "ok",
                         **owner._health_details,
                     })
+                    return
+                if path == "/v1/network" and owner._network is not None:
+                    self._send(200, owner._network())
                     return
                 if path == "/v1/snapshot":
                     self._send(200, snapshot_payload(dict(owner._states())))

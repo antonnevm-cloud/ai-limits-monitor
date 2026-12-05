@@ -42,6 +42,10 @@ def _run(args):
         _use_parent_console()
         from claude_usage_manager.network_diagnostics import main as network_main
         return network_main(args[1:])
+    elif args[:1] == ["--network-incidents"]:
+        _use_parent_console()
+        from claude_usage_manager.network_incidents import main as incidents_main
+        return incidents_main(args[1:])
     elif args == ["--backend"]:
         from claude_usage_manager.backend import main as run
     elif args == ["--uninstall"]:

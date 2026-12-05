@@ -15,6 +15,7 @@ from .database import Database
 from .models import QuotaSnapshot
 from .provider_settings import load_connections
 from .local_api import DEFAULT_PORT, LocalApiServer
+from .network_service import NetworkCollector, history as network_history
 from .quota_monitor_model import GRACE_PROVIDERS, LIVE_FAILURE_GRACE, PROVIDERS, ProviderState, cached_states, refresh_provider
 from .utils import data_dir, data_store_id, get_logger, setup_logging
 
@@ -45,7 +46,9 @@ class BackendService:
         self._requested = threading.Event()
         self._provider_requests = {provider: queue.Queue(maxsize=1) for provider in PROVIDERS}
         self._stopped = threading.Event()
+        self.network = NetworkCollector(data_dir())
         self.api = (LocalApiServer(self.states, self.request_refresh, port=port,
+                                   network=lambda: network_history(self.network.folder),
                                    health_details={"mode": "backend", "pid": os.getpid(),
                                                    "connections_schema": 1, "data_store": data_store_id()})
                     if serve_http else None)
@@ -84,6 +87,7 @@ class BackendService:
     def start(self):
         if self.api is not None:
             self.api.start()
+        self.network.start()
         if self._refresh is not None:
             self._thread = threading.Thread(target=self._collect, name="ai-limits-collector", daemon=True)
             self._thread.start()
@@ -107,6 +111,8 @@ class BackendService:
                     pass
                 if self._stopped.is_set():
                     break
+                if provider == 'claude':
+                    self.network.start()
                 try:
                     if db is None:
                         db = self._db_factory()
@@ -133,6 +139,7 @@ class BackendService:
 
     def _collect(self):
         while not self._stopped.is_set():
+            self.network.start()
             self._requested.clear()
             db = self._db_factory()
             interval = 60
@@ -150,6 +157,7 @@ class BackendService:
 
     def stop(self):
         self._stopped.set()
+        self.network.stop()
         self._requested.set()
         for pending in self._provider_requests.values():
             self._wake_provider(pending)
