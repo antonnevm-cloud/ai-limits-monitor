@@ -86,3 +86,18 @@ def test_report_reads_existing_pilot_without_modification(tmp_path):
     assert report["matched_events"] == 0
     assert all(c["status"] in {"unavailable", "not_configured"} for c in report["coverage"])
     assert db.read_bytes() == before
+
+def test_grok_technical_only_and_never_context(tmp_path):
+    path = tmp_path / "unified.jsonl"
+    items = [
+        {"ts":"2026-12-05T16:00:00Z","lvl":"info","src":"shell","msg":"startup"},
+        {"ts":"2026-12-05T17:10:00Z","lvl":"warn","src":"shell","msg":"ECONNRESET","ctx":{"secret":"SECRET_SENTINEL"}},
+        {"ts":"2026-12-05T17:11:00Z","lvl":"error","src":"grok-pager","msg":"unrelated error","ctx":{"message":"ECONNREFUSED"}},
+        {"ts":"2026-12-05T17:12:00Z","lvl":"error","src":"unrecognized","msg":"ETIMEDOUT"},
+        {"ts":"2026-12-05T17:13:00Z","lvl":"info","src":"shell","msg":"ETIMEDOUT"},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in items)+"\n",encoding="utf-8")
+    status, events = ni.grok_source(path, SINCE, NOW)
+    assert status["status"] == "available"
+    assert len(events) == 1 and events[0]["category"] == "connection_reset"
+    assert "SENTINEL" not in json.dumps([status,events])

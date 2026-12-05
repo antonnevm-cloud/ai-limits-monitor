@@ -62,8 +62,8 @@ checks apply. The endpoint reads stored data, not live logs or provider endpoint
 Recognized log sources: Claude Desktop technical main.log, the Codex technical
 logs_2.sqlite database (selected WARN/ERROR transport and retry targets only), and
 Antigravity main.log. No conversation logs, Claude Code session files, credentials
-or authentication stores are scanned. Claude Code and Grok coverage is currently
-not configured. Text reads are limited to a 1 MiB tail, incident scans to a bounded
+or authentication stores are scanned. Grok uses the bounded technical unified.jsonl
+log, ignoring its context fields. Claude Code coverage is currently not configured. Text reads are limited to a 1 MiB tail, incident scans to a bounded
 window, and coverage/staleness/truncation is shown explicitly. Incident scans run
 every five minutes for the preceding hour while enabled. Repeated overlapping
 scans are deduplicated by normalized time, source, severity and category; repeated

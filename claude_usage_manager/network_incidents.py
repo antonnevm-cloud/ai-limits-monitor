@@ -185,6 +185,52 @@ def codex_source(path: Path, since: datetime, now: datetime) -> tuple[dict, list
         return _coverage(source, "read_error"), []
 
 
+def grok_source(path: Path, since: datetime, now: datetime) -> tuple[dict, list[dict]]:
+    """Read bounded structured technical records only; ignore ctx and all payloads."""
+    source = "grok_technical"
+    try:
+        with path.open("rb") as f:
+            size = f.seek(0, 2)
+            offset = max(0, size - MAX_TAIL)
+            f.seek(offset)
+            raw = f.read(MAX_TAIL)
+    except FileNotFoundError:
+        return _coverage(source, "unavailable"), []
+    except OSError:
+        return _coverage(source, "read_error"), []
+    if offset:
+        _, sep, raw = raw.partition(b"\n")
+        if not sep:
+            return _coverage(source, "partial", records=0), []
+    if raw and not raw.endswith(b"\n"):
+        raw = raw.rpartition(b"\n")[0]
+    events, first, last, records = [], None, None, 0
+    for line in raw.splitlines():
+        try:
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                continue
+            ts, level, src = record.get("ts"), record.get("lvl"), record.get("src")
+            if not isinstance(ts, str) or not isinstance(level, str) or src not in ("shell", "grok-pager"):
+                continue
+            stamp = _stamp(ts)
+        except (ValueError, UnicodeError, OverflowError, OSError, RecursionError):
+            continue
+        records += 1
+        first = stamp if first is None else min(first, stamp)
+        last = stamp if last is None else max(last, stamp)
+        if not since <= stamp <= now or level.lower() not in ERROR_LEVELS:
+            continue
+        message = record.get("msg")
+        if isinstance(message, str) and (category := classify(message)):
+            events.append(_event("grok", source, stamp, level, category))
+    limited = bool(first is not None and first > since) or bool(offset and first is None)
+    return _coverage(source, _source_status(last, now, limited),
+                     records=records, first=_iso(first) if first else None,
+                     last=_iso(last) if last else None, tail_limited=bool(offset),
+                     window_truncated=limited, matched=len(events)), events
+
+
 def snapshots(path: Path | None, since: datetime, now: datetime) -> list[dict]:
     if path is None:
         return []
@@ -248,7 +294,7 @@ def incident_report(*, hours: int, db: Path | None = None, limit: int = 100,
         codex_source(home / ".codex" / "logs_2.sqlite", since, now),
         text_source(roaming / "Antigravity" / "logs" / "main.log", "antigravity", "antigravity_main", since, now),
         (_coverage("claude_code", "not_configured"), []),
-        (_coverage("grok", "not_configured"), []),
+        grok_source(home / ".grok" / "logs" / "unified.jsonl", since, now),
     ]
     events = sorted((e for _, items in results for e in items),
                     key=lambda e: e["observed_at"], reverse=True)
