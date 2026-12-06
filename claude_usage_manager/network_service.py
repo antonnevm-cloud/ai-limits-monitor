@@ -6,6 +6,7 @@ database, single writer, bounded retention and stable read-only reports.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -19,7 +20,7 @@ import zlib
 from .network_diagnostics import AGENTS, _verify_db, collect
 from .network_counters import system_sample
 from .network_incidents import CORRELATION_SECONDS, correlate, incident_report
-from .network_pulse import COOLDOWN_MINUTES, TRANSPORT, WINDOW_MINUTES, Pulse, evaluate, sample_status
+from .network_pulse import COOLDOWN_MINUTES, WINDOW_MINUTES, Pulse, evaluate, sample_status
 from . import network_system_history
 
 CONFIG_NAME = "network-monitor.json"
@@ -175,34 +176,48 @@ def _read_scan(folder: Path) -> dict | None:
         return None
 
 
+def _diagnostic(conn, config, latest, scan, now, system=None):
+    status = sample_status(config, latest, now)
+    events = []
+    if config["enabled"]:
+        since = _iso(now - timedelta(minutes=WINDOW_MINUTES + COOLDOWN_MINUTES))
+        events = [
+            {"observed_at": observed, "agent": agent, "category": category}
+            for observed, agent, category in conn.execute(
+                """SELECT observed_at,agent,category FROM network_incidents
+                   WHERE observed_at>=? AND observed_at<=? ORDER BY observed_at DESC LIMIT 2000""",
+                (since, _iso(now)),
+            )
+        ]
+    return evaluate({"status": status, "latest": latest, "incidents": events, "incident_scan": scan,
+                     "system": network_system_history.read_health(conn) if system is None else system,
+                     **config}, now=now)
+
+
+def _pulse_payload(pulse):
+    payload = asdict(pulse)
+    payload["coverage"] = list(payload["coverage"])
+    payload["findings"] = list(payload["findings"])
+    return payload
+
+
 def read_pulse(folder: Path, *, now: datetime | None = None) -> Pulse:
     now = now or datetime.now(timezone.utc)
     config = read_config(folder)
     if not config["enabled"]:
-        return Pulse("gray", "disabled", origin="sources")
+        return Pulse("gray", "disabled", origin="sources", collector_status="disabled", evaluated_at=now.isoformat())
     path = folder / DB_NAME
     if not path.is_file():
-        return Pulse("gray", "waiting", origin="sources")
+        return Pulse("gray", "waiting", origin="sources", evaluated_at=now.isoformat())
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             _verify_db(conn, create=False)
             row = conn.execute("SELECT payload FROM samples ORDER BY id DESC LIMIT 1").fetchone()
             latest = json.loads(row[0]) if row else None
-            status = sample_status(config, latest, now)
-            system = network_system_history.read_health(conn)
-            since = _iso(now - timedelta(minutes=WINDOW_MINUTES + COOLDOWN_MINUTES))
-            categories = sorted(TRANSPORT)
-            placeholders = ",".join("?" for _ in categories)
-            conn.row_factory = sqlite3.Row
-            events = [dict(item) for item in conn.execute(
-                f"SELECT observed_at, agent, category FROM network_incidents "
-                f"WHERE observed_at>=? AND category IN ({placeholders}) ORDER BY observed_at",
-                (since, *categories),
-            )] if status == "collecting" else []
-        return evaluate({"status": status, "latest": latest, "incidents": events,
-                         "incident_scan": _read_scan(folder), "system": system, **config}, now=now)
-    except (OSError, sqlite3.Error, ValueError):
-        return Pulse("gray", "read_error", origin="sources")
+            return _diagnostic(conn, config, latest, _read_scan(folder), now)
+    except (OSError, sqlite3.Error, ValueError, zlib.error):
+        return Pulse("gray", "read_error", origin="sources", collector_status="read_error",
+                     evaluated_at=now.isoformat())
 
 
 def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
@@ -220,6 +235,7 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
               "event_count": 0,
               "incident_scan": None, "system": None, "interpretation": "TCP observations, not provider availability"}
     if not path.is_file():
+        result["diagnostic"] = _pulse_payload(read_pulse(folder, now=now))
         return result
     now = now or datetime.now(timezone.utc)
     try:
@@ -269,6 +285,9 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
             result["incident_scan"] = _read_scan(folder)
             if include_system:
                 result["system"] = network_system_history.report(conn, now=now, hours=system_hours or hours)
+                result["diagnostic"] = _pulse_payload(_diagnostic(
+                    conn, config, result["latest"], result["incident_scan"], now, result["system"]["health"],
+                ))
     except (OSError, sqlite3.Error, ValueError, zlib.error):
         result["status"] = "read_error"
         return result

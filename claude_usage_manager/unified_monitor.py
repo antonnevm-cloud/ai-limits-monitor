@@ -58,10 +58,11 @@ class PulseButton(QPushButton):
             self._short_caption = f"Сеть · {agent}: {details}" if agent else f"Сеть · {details}"
         if pulse.origin == "system":
             short = {"retransmissions": "Рост повторов TCP", "interface_rx": "Ошибки интерфейса",
-                     "interface_tx": "Ошибки интерфейса"}
+                     "interface_tx": "Ошибки интерфейса", "connection_resets": "Повышены сбросы",
+                     "connection_failures": "Ошибки соединения"}
             self._short_caption = "Сеть · " + short.get(pulse.reason, "Проблема соединений")
         elif pulse.level == "green":
-            self._short_caption = "Сеть · Без проблем"
+            self._short_caption = "Сеть · Норма"
         detail = pulse_tooltip(pulse)
         self.setToolTip(detail)
         self.setAccessibleName(detail.split("\n", 1)[0])
@@ -185,16 +186,26 @@ class UnifiedMonitorWindow(MonitorWindow):
     @Slot(object)
     def _pulse_loaded(self, result):
         self._pulse_worker = None
+        ok, value = result
+        self._accept_pulse(value if ok else Pulse("gray", "read_error"))
+
+    @Slot(object)
+    def _accept_pulse(self, pulse):
         if self._quit:
             return
-        ok, value = result
-        pulse = value if ok else Pulse("gray", "read_error")
         previous = self._pulse
+        previous_time = timestamp(previous.evaluated_at)
+        next_time = timestamp(pulse.evaluated_at)
+        if previous_time and next_time and previous_time > next_time:
+            return
         self._pulse = pulse
         if previous != pulse:
-            self.pulse_button.set_pulse(pulse)
+            if hasattr(self, "pulse_button"):
+                self.pulse_button.set_pulse(pulse)
             if self._dashboard is not None:
                 self._dashboard.update_overview(self.states, pulse)
+            if self._network_window is not None:
+                self._network_window.render_state(pulse)
         if previous.level != "red" and pulse.level == "red":
             self._notify_pulse(pulse)
 
@@ -299,7 +310,9 @@ class UnifiedMonitorWindow(MonitorWindow):
         dashboard = self._main_window()
         if self._network_window is None:
             self._network_window = NetworkDialog(data_dir())
+            self._network_window.state_loaded.connect(self._accept_pulse)
             dashboard.add_page("network", self._network_window)
+        self._network_window.render_state(self._pulse)
         dashboard.display("network")
         if pulse is not None:
             self._network_window.focus_pulse(pulse, until=until)

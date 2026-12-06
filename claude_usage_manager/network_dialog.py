@@ -15,16 +15,17 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QFr
 from .network_diagnostics import AGENTS
 from .network_local import diagnostic_snapshot
 from .network_incidents import SIGNALS
-from .network_pulse import Pulse, TRANSPORT
+from .network_pulse import SOURCE_READY, Pulse, TRANSPORT, timestamp
 from .network_service import HOURLY_DAYS, RAW_DAYS, history, read_config, write_config
-from .network_system_view import REASONS, SystemPage, health_text, source_name
+from .network_system_view import REASONS, SystemPage, health_text, interpretation, source_name
 from .qt_theme import build_stylesheet
 from .toggle_switch import ToggleSwitch
 
 AGENT_NAMES = dict(zip(AGENTS, ("Claude", "Codex", "Grok", "Antigravity")))
 SOURCE_NAMES = {
     "claude_desktop_main": "Claude Desktop", "claude_code": "Claude Code",
-    "codex_logs_2": "Codex", "grok_unified_log": "Grok Build", "antigravity_main": "Antigravity",
+    "codex_logs_2": "Codex", "codex_technical": "Codex", "grok_unified_log": "Grok Build",
+    "grok_technical": "Grok Build", "antigravity_main": "Antigravity Desktop", "antigravity_cli": "Antigravity CLI",
 }
 STATUS = {
     "disabled": "Выключен", "waiting": "Ожидает первого замера",
@@ -36,6 +37,7 @@ STATUS = {
     "recent": "Недавние записи",
     "partial_tail": "Прочитан конец журнала", "unsupported": "Нет поддержки",
     "sample_unavailable": "Замер недоступен",
+    "no_events": "Нет новых ошибок", "inactive": "Неактивен", "client_stopped": "Не запущен",
 }
 CATEGORIES = {
     "dns": "DNS", "timeout": "Таймаут", "connection_reset": "Сброс соединения",
@@ -53,11 +55,26 @@ PULSE_LABELS = {
     "sample_unavailable": "Замер недоступен",
     "clear": "Без обнаруженных проблем",
 }
+LEVEL_LABELS = {"gray": "Недостаточно данных", "green": "Норма", "yellow": "Предупреждение", "red": "Серьезная проблема"}
+LEVEL_COLORS = {"gray": "#a8b1c0", "green": "#72cc8c", "yellow": "#edbf66", "red": "#f57980"}
+SOURCE_HELP = {
+    "no_safe_claude_log": "Штатный безопасный журнал транспортных ошибок не обнаружен.",
+    "cli_transport_only": "CLI работает. Читаются только распознанные строки транспортных компонентов.",
+    "old_log": "Нет свежих записей. Проверь выбранный профиль и активность клиента.",
+    "no_running_client": "Клиент не запущен или его журнал не обновляется.",
+    "missing_log": "Технический журнал отсутствует. Проверь каталог профиля клиента.",
+    "unknown_log_format": "Формат журнала не распознан.",
+    "cannot_read_log": "Проверь доступ к выбранному профилю.",
+    "bounded_coverage": "Доступен только ограниченный участок журнала.",
+    "log_clock": "Время записей отличается от системного.",
+}
 
 
 def pulse_caption(pulse: Pulse) -> str:
     if pulse.origin == "system" or pulse.reason in {"system_coverage", "system_pending"}:
         return REASONS.get(pulse.reason, "Общесистемная проблема")
+    if pulse.reason == "clear":
+        return "Норма"
     if pulse.reason in PULSE_LABELS:
         return PULSE_LABELS[pulse.reason] + (f" · {pulse.events} событий" if pulse.events else "")
     count = f"{pulse.events} за {pulse.minutes} мин"
@@ -73,9 +90,16 @@ def pulse_tooltip(pulse: Pulse) -> str:
     if pulse.level in {"red", "yellow"}:
         severity = "Серьезная проблема" if pulse.level == "red" else "Предупреждение"
         caption = f"{severity} · {caption}"
+    details = interpretation(pulse.details or {}) if pulse.origin == "system" else ""
+    if pulse.origin == "agents" and pulse.level in {"red", "yellow"}:
+        threshold = "6 однотипных у агента или по 3 у двух" if pulse.level == "red" else "3 однотипных у агента"
+        details = f"Подтверждено журналом агента. Порог за 15 мин: {threshold}."
+    lines = [caption]
+    if details:
+        lines.append(details)
     if pulse.observed_at:
-        return f"{caption}\nПоследний замер: {_local_time(pulse.observed_at)}"
-    return caption
+        lines.append(f"Последний замер: {_local_time(pulse.observed_at)}")
+    return "\n".join(lines)
 
 
 def _label(text, name=""):
@@ -242,6 +266,8 @@ class _Trend(QWidget):
 
 
 class NetworkDialog(QDialog):
+    state_loaded = Signal(object)
+
     def __init__(self, folder: Path, parent=None, *, history_fn=history, diagnostic_fn=diagnostic_snapshot):
         super().__init__(parent)
         self.folder = folder
@@ -316,8 +342,8 @@ class NetworkDialog(QDialog):
         self.metric_grid.setSpacing(10)
         self.metric_cards = []
         self.metrics = {}
-        for key, title in (("state", "Состояние"), ("sources", "Источники"),
-                           ("last", "Последний успешный замер"), ("events", "События за период")):
+        for key, title in (("state", "Сеть"), ("collector", "Сборщик"),
+                           ("sources", "Покрытие журналов"), ("last", "Последний успешный замер")):
             card, layout = _card()
             label = _label(title, "MetricLabel")
             label.setWordWrap(True)
@@ -331,6 +357,10 @@ class NetworkDialog(QDialog):
         self.status = _label("", "StatusText")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
+        self.reason = _label("", "StatusText")
+        self.reason.setWordWrap(True)
+        self.reason.hide()
+        root.addWidget(self.reason)
 
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
@@ -342,6 +372,29 @@ class NetworkDialog(QDialog):
         left = QVBoxLayout(self.overview_left)
         left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(12)
+        report_card, report = _card("Текущая диагностика")
+        self.findings = QTableWidget(0, 3)
+        self.findings.setHorizontalHeaderLabels(("Уровень", "Причина", "Измерение"))
+        self.findings.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.findings.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.findings.verticalHeader().hide()
+        self.findings.setMinimumHeight(205)
+        self.findings.cellDoubleClicked.connect(self._open_finding)
+        self._findings = ()
+        report.addWidget(self.findings)
+        report.addWidget(_label("Двойное нажатие открывает отчет по строке.", "Muted"))
+        self.advice = _label("", "Muted")
+        self.advice.setWordWrap(True)
+        report.addWidget(self.advice)
+        details_button = QPushButton("Как оценено состояние")
+        details_button.setCheckable(True)
+        self.report_details = _label("", "Muted")
+        self.report_details.setWordWrap(True)
+        self.report_details.hide()
+        details_button.toggled.connect(self.report_details.setVisible)
+        report.addWidget(details_button)
+        report.addWidget(self.report_details)
+        left.addWidget(report_card)
 
         chart_card, layout = _card()
         chart_header = QHBoxLayout()
@@ -435,6 +488,9 @@ class NetworkDialog(QDialog):
         layout.addWidget(QLabel("Покрытие источников диагностических журналов"))
         self.coverage = _table(("Источник", "Состояние", "Последняя запись", "Совпадения"))
         layout.addWidget(self.coverage)
+        self.source_notes = _label("", "Muted")
+        self.source_notes.setWordWrap(True)
+        layout.addWidget(self.source_notes)
 
         incidents = QWidget()
         self.event_page = incidents
@@ -580,6 +636,67 @@ class NetworkDialog(QDialog):
         self.tabs.setCurrentWidget(self.event_page)
         self.refresh()
 
+    def _open_finding(self, row, _column):
+        if not 0 <= row < len(self._findings):
+            return
+        item = self._findings[row]
+        self.focus_pulse(Pulse(
+            item["level"], item["reason"], item.get("events", 0), item.get("agent"), item.get("category"),
+            item.get("minutes", 15), item["origin"], details=item,
+        ))
+
+    @staticmethod
+    def _finding_label(item):
+        if item["origin"] == "system":
+            label = {"red": "Серьезный", "yellow": "Предупреждение", "gray": "Наблюдение"}[item["level"]]
+            reasons = {"retransmissions": ("Повторы TCP", "retransmitted_segments"),
+                       "connection_resets": ("Сбросы соединений", "established_resets"),
+                       "connection_failures": ("Ошибки соединения", "connection_attempt_failures"),
+                       "interface_rx": ("Ошибки приема", "rx_error"), "interface_tx": ("Ошибки отправки", "tx_error")}
+            name, metric = reasons.get(item["reason"], (REASONS.get(item["reason"], item["reason"]), ""))
+            values = item.get("evidence") or {}
+            count = values.get(metric)
+            if metric in {"rx_error", "tx_error"}:
+                count = (count or 0) + values.get(metric.replace("error", "drop"), 0)
+            scope = source_name(item.get("source"), item.get("kind"))
+            return label, f"{name} · {scope}", f"{count} за 5 мин" if count is not None else "Данные в отчете"
+        category = CATEGORIES.get(item.get("category"), item.get("category", "Событие"))
+        label = {"quota": "Ограничение", "access": "Доступ", "service": "Ответ сервиса",
+                 "transport": LEVEL_LABELS[item["level"]]}.get(item["reason"], "Событие")
+        agent = AGENT_NAMES.get(item.get("agent"), item.get("agent", ""))
+        return label, f"{agent} · {category}", f'{item.get("events", 0)} за {item.get("minutes", 15)} мин'
+
+    def render_state(self, pulse):
+        last = getattr(self, "_state", None)
+        previous_time = timestamp(last.evaluated_at) if last else None
+        current_time = timestamp(pulse.evaluated_at)
+        if previous_time and current_time and previous_time > current_time:
+            return
+        self._state = pulse
+        title = "Наблюдение" if pulse.origin == "system" and pulse.level == "gray" else LEVEL_LABELS[pulse.level]
+        self.metrics["state"].setText(title)
+        self.metrics["state"].setStyleSheet(f"color: {LEVEL_COLORS[pulse.level]};")
+        collector = {"collecting": "Активен", "disabled": "Выключен", "stale": "Нет свежего замера",
+                     "waiting": "Ожидает замера"}.get(pulse.collector_status, "Данные недоступны")
+        self.metrics["collector"].setText(collector)
+        main_text = health_text(pulse.details) if pulse.origin == "system" and pulse.details else pulse_caption(pulse)
+        self.reason.setText(main_text)
+        self.reason.setVisible(pulse.level != "green")
+        self._findings = pulse.findings
+        _fill(self.findings, [self._finding_label(item) for item in self._findings]
+              or [("—", "Подтвержденных проблем нет", "Доступные данные отражены выше")])
+        detail = pulse_tooltip(pulse)
+        if pulse.details and pulse.details.get("detected_at"):
+            detail += f'\nОбнаружено: {_local_time(pulse.details["detected_at"])}.'
+        advice = interpretation(pulse.details) if pulse.origin == "system" and pulse.details else ""
+        if pulse.origin == "agents" and pulse.level in {"red", "yellow"}:
+            advice = "Открой события, чтобы увидеть время ошибок и соседние замеры."
+        if pulse.origin == "sources" and pulse.level == "gray":
+            advice = "Открой источники, чтобы проверить покрытие и время последнего замера."
+        self.advice.setText(advice)
+        self.advice.setVisible(bool(advice))
+        self.report_details.setText(detail)
+
     def _query(self):
         return (self.period.currentData(), self.event_period.currentData(),
                 self.agent_filter.currentData(), self.category_filter.currentData(), self._event_until,
@@ -621,6 +738,10 @@ class NetworkDialog(QDialog):
     def render_history(self, data, filtered=None):
         filtered = data if filtered is None else filtered
         self._data = {"overview": data, "filtered_events": filtered["incidents"]}
+        if report := data.get("diagnostic"):
+            state = Pulse(**report)
+            self.render_state(state)
+            self.state_loaded.emit(state)
         self.system_page.render(data.get("system"), enabled=data["enabled"],
                                 stale=data["status"] in {"stale", "read_error"})
         with QSignalBlocker(self.enabled):
@@ -629,22 +750,11 @@ class NetworkDialog(QDialog):
         status = data["status"]
         scan = data.get("incident_scan") or {}
         coverage = scan.get("coverage", [])
-        status_text = STATUS.get(status, status)
-        if status == "collecting":
-            available = sum(c["status"] == "available" for c in coverage)
-            status_text = "Сбор активен"
-            if latest.get("status") != "ok" or not coverage or available < len(coverage):
-                status_text = "Частичное покрытие"
-        self.metrics["state"].setText(status_text)
-        state_color = ("#72cc8c" if status_text == "Сбор активен" else
-                       "#edbf66" if status == "collecting" else "#a8b1c0")
-        self.metrics["state"].setStyleSheet(f"color: {state_color};")
         self.metrics["sources"].setText(
-            f'{sum(c["status"] == "available" for c in coverage)} из {len(coverage)} доступно'
+            f'{sum(c["status"] in SOURCE_READY for c in coverage)} из {len(coverage)} доступны'
             if coverage else "Нет сведений"
         )
         self.metrics["last"].setText(_local_time(data.get("last_success")))
-        self.metrics["events"].setText(str(data.get("event_count", 0)))
         self.status.setText({
             "disabled": "Показана сохраненная история.",
             "waiting": "История появится после первого замера.",
@@ -665,17 +775,22 @@ class NetworkDialog(QDialog):
              _local_time(c.get("last")), c.get("matched"))
             for c in coverage
         ])
+        self.source_notes.setText("\n".join(
+            f'{SOURCE_NAMES.get(c["source"], c["source"])}. {SOURCE_HELP[c["reason"]]}'
+            for c in coverage if c.get("reason") in SOURCE_HELP
+        ))
         _fill(self.coverage_summary, [
             (SOURCE_NAMES.get(c["source"], c["source"]), STATUS.get(c["status"], c["status"])) for c in coverage
         ] or [("Технические журналы", "Нет замеров")])
         for index, source in enumerate(coverage):
-            color = {"available": "#72cc8c", "partial": "#edbf66", "unavailable": "#f57980"}
+            color = {"available": "#72cc8c", "no_events": "#72cc8c", "partial": "#edbf66", "unavailable": "#a8b1c0"}
             self.coverage_summary.item(index, 1).setForeground(QColor(color.get(source["status"], "#a8b1c0")))
         visible_sources = max(1, len(coverage))
-        self.coverage_summary.setFixedHeight(
-            self.coverage_summary.horizontalHeader().sizeHint().height()
-            + self.coverage_summary.verticalHeader().defaultSectionSize() * visible_sources + 4
-        )
+        self.coverage_summary.ensurePolished()
+        self.coverage_summary.resizeRowsToContents()
+        header = self.coverage_summary.horizontalHeader().sizeHint().height()
+        rows_height = sum(self.coverage_summary.rowHeight(index) for index in range(visible_sources))
+        self.coverage_summary.setFixedHeight(header + rows_height + 6)
         self.trend.set_rows(data["hourly"])
         self.history_status.setText(f'Замеров за период: {data["samples"]}')
         _fill(self.hourly, [

@@ -71,7 +71,7 @@ def _require_windows():
         raise OSError("Windows only")
 
 
-def _read_processes() -> dict[int, str]:
+def process_names() -> dict[int, str]:
     _require_windows()
     k32 = ct.WinDLL("kernel32", use_last_error=True)
     snapshot = k32.CreateToolhelp32Snapshot
@@ -94,9 +94,7 @@ def _read_processes() -> dict[int, str]:
         if not first(handle, ct.byref(entry)):
             raise ct.WinError(ct.get_last_error())
         while True:
-            agent = EXECUTABLES.get(entry.exe.casefold())
-            if agent is not None:
-                result[entry.pid] = agent
+            result[entry.pid] = entry.exe.casefold()
             if not nxt(handle, ct.byref(entry)):
                 if ct.get_last_error() != 18:  # ERROR_NO_MORE_FILES
                     raise ct.WinError(ct.get_last_error())
@@ -104,6 +102,10 @@ def _read_processes() -> dict[int, str]:
     finally:
         close(handle)
     return result
+
+
+def _read_processes() -> dict[int, str]:
+    return {pid: EXECUTABLES[name] for pid, name in process_names().items() if name in EXECUTABLES}
 
 
 def _decode_table(raw: bytes, family: int) -> list[TcpRow]:

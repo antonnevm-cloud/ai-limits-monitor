@@ -11,6 +11,8 @@ TRANSPORT = frozenset({
 })
 WINDOW_MINUTES = 15
 COOLDOWN_MINUTES = 5
+SOURCE_READY = {"available", "no_events"}
+SEVERITY = {"gray": 0, "green": 1, "yellow": 2, "red": 3}
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,10 @@ class Pulse:
     origin: str = "agents"
     observed_at: str | None = None
     details: dict | None = None
+    evaluated_at: str | None = None
+    collector_status: str = "waiting"
+    coverage: tuple = ()
+    findings: tuple = ()
 
 
 def timestamp(value: str | None) -> datetime | None:
@@ -74,6 +80,9 @@ def _classify(events: list[tuple]) -> Pulse | None:
 def _evaluate_agents(snapshot: dict, now: datetime) -> Pulse:
     latest = snapshot.get("latest")
     status = snapshot.get("status", "waiting")
+    scan = snapshot.get("incident_scan") or {}
+    scanned = timestamp(scan.get("until"))
+    scan_fresh = scanned is not None and 0 <= (now - scanned).total_seconds() <= 600
     if status != "collecting":
         return Pulse("gray", status)
 
@@ -106,26 +115,53 @@ def _evaluate_agents(snapshot: dict, now: datetime) -> Pulse:
     if remaining:
         return remaining
 
-    scan = snapshot.get("incident_scan") or {}
-    scanned = timestamp(scan.get("until"))
     coverage = [source.get("status") for source in scan.get("coverage", ())
-                if source.get("status") != "not_configured"]
+                if source.get("status") not in {"not_configured", "disabled", "inactive", "client_stopped"}]
     if not latest or latest.get("status") != "ok":
         return Pulse("gray", "partial", len(current))
-    if not scanned or not 0 <= (now - scanned).total_seconds() <= 600 or not coverage:
+    if not scan_fresh or not coverage:
         return Pulse("gray", "coverage", len(current))
-    if scan.get("details_truncated") or any(source != "available" for source in coverage):
+    if scan.get("details_truncated") or any(source not in SOURCE_READY for source in coverage):
         return Pulse("gray", "partial", len(current))
     if current:
         return Pulse("gray", "isolated", len(current))
     return Pulse("green", "clear")
 
 
+def _event_findings(incidents, now):
+    grouped = {}
+    start = now - timedelta(minutes=WINDOW_MINUTES)
+    for event in incidents:
+        when = timestamp(event.get("observed_at"))
+        agent, category = event.get("agent"), event.get("category")
+        if when and start <= when <= now and agent and category:
+            grouped.setdefault((agent, category), set()).add(when)
+    findings = []
+    for (agent, category), times in grouped.items():
+        if category in TRANSPORT and len(times) < 3:
+            continue
+        outcome = "transport" if category in TRANSPORT else (
+            "quota" if category == "http_429" else "access" if category in {"http_401", "http_403"} else "service"
+        )
+        findings.append({
+            "origin": "agents", "reason": outcome, "category": category, "agent": agent,
+            "events": len(times), "minutes": WINDOW_MINUTES, "detected_at": min(times).isoformat(),
+            "confirmed_at": max(times).isoformat(), "confidence": "agent_log",
+            "level": ("red" if len(times) >= 6 else "yellow") if outcome == "transport" else "gray",
+            "threshold": ("6 за 15 мин" if len(times) >= 6 else "3 за 15 мин") if outcome == "transport" else None,
+        })
+    return findings
+
+
 def evaluate(snapshot: dict, *, now: datetime | None = None) -> Pulse:
     now = now or datetime.now(timezone.utc)
     agent = _evaluate_agents(snapshot, now)
     latest = snapshot.get("latest") or {}
-    agent = replace(agent, observed_at=latest.get("observed_at"))
+    scan = snapshot.get("incident_scan") or {}
+    meta = {"observed_at": latest.get("observed_at"), "evaluated_at": now.isoformat(),
+            "collector_status": snapshot.get("status", "waiting"),
+            "coverage": tuple(scan.get("coverage", ()))}
+    agent = replace(agent, **meta)
     if snapshot.get("status") == "disabled":
         return replace(agent, origin="sources")
     if "system" not in snapshot:
@@ -135,13 +171,21 @@ def evaluate(snapshot: dict, *, now: datetime | None = None) -> Pulse:
     fresh = observed is not None and 0 <= (now - observed).total_seconds() <= max(
         90, snapshot.get("interval_seconds", 30) * 3
     )
-    rank = {"gray": 0, "green": 1, "yellow": 2, "red": 3}
-    if fresh and rank.get(system.get("level"), 0) >= 2 and rank[system["level"]] > rank[agent.level]:
-        return Pulse(system["level"], system["reason"], minutes=5, origin="system",
-                     observed_at=system["observed_at"], details=system)
+    findings = _event_findings(snapshot.get("incidents", ()), now)
+    if fresh:
+        findings.extend({**item, "origin": "system", "minutes": 5} for item in system.get("findings", ()))
+    findings.sort(key=lambda item: (-SEVERITY.get(item.get("level"), 0), -item.get("events", 0), item.get("reason", "")))
+    meta["findings"] = tuple(findings)
+    agent = replace(agent, findings=meta["findings"])
+    systemic = fresh and SEVERITY.get(system.get("level"), 0) >= 2
+    activity = fresh and system.get("confidence") == "counter_only" and agent.level not in {"red", "yellow"}
+    if (systemic and SEVERITY[system["level"]] > SEVERITY[agent.level]) or activity:
+        meta["observed_at"] = system["observed_at"]
+        return Pulse(system["level"], system["reason"], minutes=5, origin="system", details=system, **meta)
     if agent.level in {"red", "yellow"}:
         return agent
     if not fresh or system.get("level") != "green":
+        meta["observed_at"] = system.get("observed_at") or agent.observed_at
         return Pulse("gray", system.get("reason", "system_coverage") if fresh else "system_coverage",
-                     origin="sources", observed_at=system.get("observed_at") or agent.observed_at, details=system)
+                     origin="sources", details=system, **meta)
     return replace(agent, origin="sources") if agent.level == "gray" else agent

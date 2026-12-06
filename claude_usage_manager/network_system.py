@@ -2,11 +2,22 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from statistics import median
 
 WINDOWS = (5, 15, 60)
 MIN_COVERAGE_SECONDS = 180
 MIN_PACKETS = 1000
 ALERT_GRACE_SECONDS = 300
+METHOD_VERSION = 2
+REFERENCE_MINIMUM = 24
+REFERENCE_HOURS = 6
+RATE_SCALE = 1000
+SYSTEM_THRESHOLDS = {
+    "retransmissions": ("20 и индекс 1%", "100 и индекс 5%"),
+    "interface_rx": ("10 и доля 1%", "50 и доля 5%"),
+    "interface_tx": ("25 и 5 в минуту", "100 и 20 в минуту"),
+}
+COUNTER_FIELDS = {"connection_resets": "established_resets", "connection_failures": "connection_attempt_failures"}
 
 
 def counter_delta(previous: int, current: int, bits: int, seconds: float) -> int | None:
@@ -107,6 +118,35 @@ def measurements(source: dict) -> dict:
     return values
 
 
+def counter_profile(rows, traffic, metric):
+    """Compare only complete, similarly loaded windows across several hours."""
+    selected = [r for r in rows if traffic / 2 <= r["segments"] <= traffic * 2 and r["seconds"] >= 240]
+    if len(selected) < REFERENCE_MINIMUM:
+        return {"samples": len(selected), "ready": False}
+    extent = (datetime.fromisoformat(selected[-1]["bucket"])
+              - datetime.fromisoformat(selected[0]["bucket"])).total_seconds()
+    if extent < REFERENCE_HOURS * 3600:
+        return {"samples": len(selected), "ready": False}
+    values = [RATE_SCALE * r[metric] / r["segments"] for r in selected]
+    middle = median(values)
+    mad = median(abs(value - middle) for value in values)
+    return {"samples": len(values), "ready": True, "median": middle,
+            "upper": middle + max(4 * mad, middle * 0.5, 0.25)}
+
+
+def counter_observation(reason, source, reference):
+    metrics = measurements(source)
+    count = metrics[COUNTER_FIELDS[reason]]
+    volume = metrics["sent_segments"]
+    density = RATE_SCALE * count / volume if volume else None
+    profile = counter_profile(reference, volume, COUNTER_FIELDS[reason])
+    minimum = 15 if reason == "connection_resets" else 10
+    high = count >= minimum and source["seconds"] >= MIN_COVERAGE_SECONDS and volume >= MIN_PACKETS
+    return {"reason": reason, "evidence": metrics, "count": count, "density": density,
+            "profile": profile, "objective_minimum": minimum, "high": high,
+            "elevated": high and profile["ready"] and density > profile["upper"]}
+
+
 def _threshold(count, ratio, *, warn_count, red_count) -> int:
     if ratio is None:
         return 0
@@ -132,18 +172,6 @@ def _signals(sources: dict) -> tuple[dict, set]:
             result[key, "retransmissions"] = _threshold(
                 m["retransmitted_segments"], m["retransmission_ratio"], warn_count=20, red_count=100
             )
-            attempts = m["connection_attempts"]
-            if attempts >= 100:
-                count = m["connection_attempt_failures"]
-                result[key, "connection_failures"] = _threshold(
-                    count, count / attempts, warn_count=10, red_count=30
-                )
-            resets = m["established_resets"]
-            # Use an event rate, not a purported fraction of established sessions.
-            per_minute = resets * 60 / source["seconds"]
-            result[key, "connection_resets"] = 2 if resets >= 50 and per_minute >= 10 else (
-                1 if resets >= 15 and per_minute >= 3 else 0
-            )
         elif source["kind"] in {"physical", "virtual", "tunnel"}:
             if m["rx_total"] >= MIN_PACKETS:
                 enough.add(key)
@@ -162,7 +190,7 @@ def _signals(sources: dict) -> tuple[dict, set]:
     return result, enough
 
 
-def system_health(rows, latest, previous_health=None):
+def system_health(rows, latest, previous_health=None, references=None):
     now = datetime.fromisoformat(latest["observed_at"])
     recent = window(rows, now, 5)
     earlier = window(rows, now - timedelta(minutes=5), 5)
@@ -171,33 +199,69 @@ def system_health(rows, latest, previous_health=None):
     a, adequate_a = _signals(recent)
     b, adequate_b = _signals(earlier)
     sustained = sorted((min(level, b.get(key, 0)), key) for key, level in a.items() if level)
-    level, pair = sustained[-1] if sustained else (0, (None, None))
+    findings = []
+    for level, (key, reason) in reversed(sustained):
+        if not level:
+            continue
+        warn, red = SYSTEM_THRESHOLDS[reason]
+        findings.append({
+            "level": "red" if level == 2 else "yellow", "reason": reason,
+            "source": key, "kind": recent[key]["kind"], "confirmed_at": latest["observed_at"],
+            "evidence": measurements(recent[key]), "seconds": recent[key]["seconds"],
+            "threshold": red if level == 2 else warn, "confidence": "confirmed_metric",
+        })
+    for key in ("ipv4", "ipv6"):
+        if key not in recent:
+            continue
+        reference = (references or {}).get(key, [])
+        for reason in COUNTER_FIELDS:
+            observed = counter_observation(reason, recent[key], reference)
+            if not observed["high"]:
+                continue
+            earlier_observation = counter_observation(reason, earlier[key], reference) if key in earlier else {}
+            elevated = observed["elevated"] and earlier_observation.get("elevated")
+            findings.append({
+                **observed, "level": "yellow" if elevated else "gray", "source": key, "kind": "tcp",
+                "confidence": "baseline_deviation" if elevated else "counter_only",
+                "seconds": recent[key]["seconds"], "confirmed_at": latest["observed_at"],
+            })
+    severity = {"red": 2, "yellow": 1, "gray": 0}
+    findings.sort(key=lambda finding: severity[finding["level"]], reverse=True)
     interfaces = latest["interfaces"]
     available = (interfaces is not None and any(source["kind"] == "tcp" for source in fresh_sources.values())
                  and any(source["kind"] in {"physical", "virtual", "tunnel"} for source in fresh_sources.values()))
-    base = {"observed_at": latest["observed_at"], "level": "gray", "reason": "system_coverage"}
+    base = {"observed_at": latest["observed_at"], "level": "gray", "reason": "system_coverage",
+            "method": METHOD_VERSION, "findings": findings}
     if not rows or rows[-1]["seconds"] is None:
         return base
-    if level:
-        source, reason = pair
+    if findings and findings[0]["level"] != "gray":
+        head = findings[0]
+        source, reason = head["source"], head["reason"]
         previous_level = (previous_health or {}).get("level")
         previous_stamp = (previous_health or {}).get("confirmed_at")
-        if (previous_level == "red" and level == 1 and previous_health.get("source") == source
+        if (previous_level == "red" and head["level"] == "yellow" and previous_health.get("source") == source
                 and previous_health.get("reason") == reason and previous_stamp
                 and (now - datetime.fromisoformat(previous_stamp)).total_seconds() < ALERT_GRACE_SECONDS):
-            return dict(previous_health, observed_at=latest["observed_at"], recovering=True)
-        return {
-            **base, "level": "red" if level == 2 else "yellow", "reason": reason,
-            "source": source, "kind": recent[source]["kind"], "confirmed_at": latest["observed_at"],
-            "evidence": measurements(recent[source]), "seconds": recent[source]["seconds"],
-        }
+            return dict(previous_health, observed_at=latest["observed_at"], recovering=True, findings=findings)
+        if previous_health and previous_health.get("source") == source and previous_health.get("reason") == reason:
+            head["detected_at"] = previous_health.get("detected_at", head["confirmed_at"])
+        else:
+            head["detected_at"] = head["confirmed_at"]
+        return {**base, **head}
     if available and adequate_a.intersection(adequate_b):
         previous_stamp = (previous_health or {}).get("confirmed_at")
-        if previous_stamp and previous_health.get("source") in recent and (
+        if previous_stamp and previous_health.get("level") in {"yellow", "red"} and previous_health.get("source") in recent and (
             0 <= (now - datetime.fromisoformat(previous_stamp)).total_seconds() < ALERT_GRACE_SECONDS
         ):
-            return dict(previous_health, observed_at=latest["observed_at"], recovering=True)
+            return dict(previous_health, observed_at=latest["observed_at"], recovering=True, findings=findings)
         if any(a.values()):
             return {**base, "reason": "system_pending"}
+        if (previous_health and previous_health.get("level") in {"yellow", "red"}
+                and previous_health.get("source") in adequate_a.intersection(adequate_b)):
+            base["cleared"] = previous_health["reason"]
+        if any(not finding["profile"]["ready"] or finding["elevated"] for finding in findings):
+            return {**base, **findings[0]}
         return {**base, "level": "green", "reason": "clear"}
+    if findings:
+        return {**base, **findings[0]}
     return base

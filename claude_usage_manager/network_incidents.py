@@ -11,13 +11,15 @@ from bisect import bisect_left
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import heapq
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 
-from .network_diagnostics import _verify_db
+from .network_diagnostics import _verify_db, process_names
+from .provider_settings import antigravity_cli_profile, load_connections, provider_profile
 
 MAX_TAIL = 1024 * 1024
 MAX_RECORDS = 10000
@@ -62,6 +64,9 @@ HEADER = re.compile(
 )
 ERROR_LEVELS = {"error", "warn", "warning", "fatal"}
 CLASSIFICATION_ORDER = sorted(SIGNALS, key=lambda signal: not signal[0].startswith("http_"))
+GO_HEADER = re.compile(rb"^([IWEF])(\d{2})(\d{2}) (\d\d:\d\d:\d\d\.\d+)\s+\d+\s+([a-zA-Z0-9_]+\.go):\d+\]")
+CLI_TRANSPORT_FILES = {b"transport.go", b"http_transport.go", b"client_transport.go",
+                       b"roundtripper.go", b"http_client.go", b"retry_http.go"}
 
 
 def _stamp(value: str) -> datetime:
@@ -162,7 +167,7 @@ def codex_source(path: Path, since: datetime, now: datetime) -> tuple[dict, list
             first = datetime.fromtimestamp(first_ts, timezone.utc) if first_ts is not None else None
             last = datetime.fromtimestamp(last_ts, timezone.utc) if last_ts is not None else None
             clauses, args = [], []
-            for category, needles in SIGNALS:
+            for category, needles in CLASSIFICATION_ORDER:
                 clauses.append("WHEN " + " OR ".join(
                     "instr(lower(feedback_log_body), ?) > 0" for _ in needles) + " THEN ?")
                 args.extend(needles)
@@ -282,22 +287,151 @@ def _established(family: dict | None) -> int | None:
     return None if family is None else family["states"].get("established", 0)
 
 
+def _augment_coverage(row, running=None):
+    row = dict(row)
+    if row["status"] in {"stale", "unavailable"} and running is False:
+        row.update(status="client_stopped" if row["status"] == "unavailable" else "inactive",
+                   reason="no_running_client")
+    elif row["status"] == "available" and not row.get("matched"):
+        row.update(status="no_events", reason="no_transport_events")
+    else:
+        row.setdefault("reason", {
+            "stale": "old_log", "unavailable": "missing_log", "unsupported_format": "unknown_log_format",
+            "unsupported_schema": "unknown_log_format", "read_error": "cannot_read_log",
+            "partial": "bounded_coverage", "clock_mismatch": "log_clock",
+        }.get(row["status"], "active_log"))
+    return row
+
+
+def _antigravity_desktop_log(roaming, profile=None):
+    folders = [roaming / "Antigravity" / "logs"]
+    if profile is not None:
+        folders.insert(0, profile / "logs")
+    candidates = []
+    for folder in folders:
+        try:
+            for file in [folder / "main.log", *folder.glob("*/main.log")]:
+                if file.is_file():
+                    candidates.append((file.stat().st_mtime, file))
+        except OSError:
+            continue
+    return max(candidates)[1] if candidates else folders[0] / "main.log"
+
+
+def _cli_timestamp(match, modified):
+    month, day, clock = match[2].decode(), match[3].decode(), match[4].decode()
+    local = modified.astimezone()
+    candidates = []
+    for reference in (local, modified):
+        naive = datetime.fromisoformat(f"{reference.year:04d}-{month}-{day}T{clock}")
+        stamp = naive.replace(tzinfo=reference.tzinfo).astimezone(timezone.utc)
+        if stamp - modified > timedelta(days=180):
+            stamp = stamp.replace(year=stamp.year - 1)
+        candidates.append(stamp)
+    return min(candidates, key=lambda stamp: abs(stamp - modified))
+
+
+def antigravity_cli_source(profile, since, now):
+    """Bounded technical headers and allowlisted transport messages from agy."""
+    source = "antigravity_cli"
+    try:
+        choices = heapq.nlargest(24, ((f.stat().st_mtime, f) for f in (profile / "log").glob("cli-*.log")
+                                     if f.is_file()), key=lambda pair: pair[0])
+    except OSError:
+        return _coverage(source, "read_error", reason="cannot_read_log"), []
+    if not choices:
+        return _coverage(source, "unavailable", reason="missing_cli_log"), []
+    events, last, records = [], None, 0
+    for modified, path in choices:
+        mtime = datetime.fromtimestamp(modified, timezone.utc)
+        if mtime < since:
+            break
+        try:
+            with path.open("rb") as stream:
+                size = stream.seek(0, 2)
+                offset = max(0, size - 32768)
+                stream.seek(offset)
+                raw = stream.read(32768)
+            if offset:
+                raw = raw.partition(b"\n")[2]
+            if raw and not raw.endswith(b"\n"):
+                raw = raw.rpartition(b"\n")[0]
+            for line in raw.splitlines():
+                match = GO_HEADER.match(line[:160])
+                if not match:
+                    continue
+                stamp = _cli_timestamp(match, mtime)
+                last = stamp if last is None else max(last, stamp)
+                records += 1
+                if match[1] not in {b"W", b"E", b"F"} or match[5] not in CLI_TRANSPORT_FILES:
+                    continue
+                if since <= stamp <= now:
+                    message = line[match.end():match.end() + 256].decode("utf-8", errors="replace")
+                    if category := classify(message):
+                        events.append(_event("antigravity", source, stamp,
+                                             "warn" if match[1] == b"W" else "error", category))
+        except (OSError, ValueError, UnicodeError):
+            continue
+    if not records:
+        newest = datetime.fromtimestamp(choices[0][0], timezone.utc)
+        status = "stale" if (now - newest).total_seconds() > STALE_SECONDS else "unsupported_format"
+        return _coverage(source, status, reason="old_log" if status == "stale" else "unknown_log_format",
+                         last=_iso(newest)), []
+    return _coverage(source, "partial", reason="cli_transport_only", records=records,
+                     last=_iso(last), matched=len(events)), events
+
+
 def incident_report(*, hours: int, db: Path | None = None, limit: int = 100,
                     now: datetime | None = None, home: Path | None = None,
-                    local: Path | None = None, roaming: Path | None = None) -> dict:
+                    local: Path | None = None, roaming: Path | None = None,
+                    connections=None, activity=None) -> dict:
     if not 1 <= hours <= 168 or not 1 <= limit <= 200:
         raise ValueError("hours 1-168, limit 1-200")
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(hours=hours)
+    live = home is None and local is None and roaming is None
     home = home or Path.home()
     local = local or Path(os.environ.get("LOCALAPPDATA", str(home)))
     roaming = roaming or Path(os.environ.get("APPDATA", str(home)))
+    connections = load_connections() if connections is None and live else connections
+    if activity is None and live:
+        try:
+            names = set(process_names().values())
+            activity = {"antigravity_main": "antigravity.exe" in names, "antigravity_cli": "agy.exe" in names,
+                        "codex_technical": "codex.exe" in names,
+                        "grok_technical": bool({"grok.exe", "grok-build.exe"}.intersection(names))}
+        except OSError:
+            activity = {}
+    activity = activity or {}
+    profiles = {key: provider_profile(key, value) for key, value in (connections or {}).items() if value.enabled}
+    def enabled(key):
+        return connections is None or key in profiles
+
+    def source(key, identifier, reader):
+        if not enabled(key):
+            return _coverage(identifier, "disabled", reason="disabled_in_settings"), []
+        status, events = reader()
+        return (_augment_coverage(status, activity.get(status["source"])), events) if live else (status, events)
+
+    def antigravity():
+        desktop = text_source(_antigravity_desktop_log(roaming, profiles.get("antigravity")),
+                              "antigravity", "antigravity_main", since, now)
+        if connections and (activity.get("antigravity_cli") or desktop[0]["status"] in {"stale", "unavailable"}):
+            cli = antigravity_cli_source(antigravity_cli_profile(connections["antigravity"]), since, now)
+            if cli[0]["status"] == "partial":
+                return cli
+        return desktop
+
     results = [
-        text_source(local / "Claude" / "logs" / "main.log", "claude", "claude_desktop_main", since, now),
-        codex_source(home / ".codex" / "logs_2.sqlite", since, now),
-        text_source(roaming / "Antigravity" / "logs" / "main.log", "antigravity", "antigravity_main", since, now),
-        (_coverage("claude_code", "not_configured"), []),
-        grok_source(home / ".grok" / "logs" / "unified.jsonl", since, now),
+        source("claude", "claude_desktop_main", lambda: text_source(local / "Claude" / "logs" / "main.log",
+               "claude", "claude_desktop_main", since, now)),
+        source("codex", "codex_technical", lambda: codex_source(profiles.get("codex", home / ".codex") /
+                                                               "logs_2.sqlite", since, now)),
+        source("antigravity", "antigravity_main", antigravity),
+        (_coverage("claude_code", "not_configured" if enabled("claude") else "disabled",
+                   reason="no_safe_claude_log" if enabled("claude") else "disabled_in_settings"), []),
+        source("grok", "grok_technical", lambda: grok_source(profiles.get("grok", home / ".grok") /
+                                                           "logs" / "unified.jsonl", since, now)),
     ]
     events = sorted((e for _, items in results for e in items),
                     key=lambda e: e["observed_at"], reverse=True)
