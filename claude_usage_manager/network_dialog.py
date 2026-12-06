@@ -17,6 +17,7 @@ from .network_local import diagnostic_snapshot
 from .network_incidents import SIGNALS
 from .network_pulse import Pulse, TRANSPORT
 from .network_service import HOURLY_DAYS, RAW_DAYS, history, read_config, write_config
+from .network_system_view import REASONS, SystemPage, health_text, source_name
 from .qt_theme import build_stylesheet
 from .toggle_switch import ToggleSwitch
 
@@ -55,6 +56,8 @@ PULSE_LABELS = {
 
 
 def pulse_caption(pulse: Pulse) -> str:
+    if pulse.origin == "system" or pulse.reason in {"system_coverage", "system_pending"}:
+        return REASONS.get(pulse.reason, "Общесистемная проблема")
     if pulse.reason in PULSE_LABELS:
         return PULSE_LABELS[pulse.reason] + (f" · {pulse.events} событий" if pulse.events else "")
     count = f"{pulse.events} за {pulse.minutes} мин"
@@ -63,6 +66,16 @@ def pulse_caption(pulse: Pulse) -> str:
         category = CATEGORIES.get(pulse.category, "сетевые события")
         return f"{name}: {category.lower()}, {count}"
     return f"Сетевые события: {count}"
+
+
+def pulse_tooltip(pulse: Pulse) -> str:
+    caption = health_text(pulse.details) if pulse.origin == "system" and pulse.details else pulse_caption(pulse)
+    if pulse.level in {"red", "yellow"}:
+        severity = "Серьезная проблема" if pulse.level == "red" else "Предупреждение"
+        caption = f"{severity} · {caption}"
+    if pulse.observed_at:
+        return f"{caption}\nПоследний замер: {_local_time(pulse.observed_at)}"
+    return caption
 
 
 def _label(text, name=""):
@@ -264,16 +277,20 @@ class NetworkDialog(QDialog):
         header = QHBoxLayout()
         header.setSpacing(16)
         heading = QVBoxLayout()
-        heading.addWidget(_label("Сетевая диагностика", "AppTitle"))
+        title = _label("Сетевая диагностика", "AppTitle")
+        title.setWordWrap(True)
+        heading.addWidget(title)
         subtitle = _label("Локальная история соединений и ошибок из технических журналов.", "Subtitle")
         subtitle.setWordWrap(True)
         heading.addWidget(subtitle)
         actions = QHBoxLayout()
         self.diag_button = QPushButton("Запустить диагностику")
+        self.diag_button.setAccessibleName("Запустить диагностику")
         self.diag_button.setObjectName("NetworkPrimary")
         self.diag_button.clicked.connect(self._diagnose)
         actions.addWidget(self.diag_button)
         self.export_button = QPushButton("Экспорт отчета")
+        self.export_button.setAccessibleName("Экспорт отчета")
         self.export_button.clicked.connect(self._export)
         actions.addWidget(self.export_button)
         actions.addStretch()
@@ -467,6 +484,9 @@ class NetworkDialog(QDialog):
         self.diag_text.setPlaceholderText("Запусти диагностику, чтобы посмотреть локальные счетчики, маршруты и соединения.")
         layout.addWidget(self.diag_text)
         self.tabs.addTab(diagnostics, "Диагностика")
+        self.system_page = SystemPage()
+        self.system_page.period_changed.connect(self._system_period_changed)
+        self.tabs.addTab(self.system_page, "Система")
         self.timer = QTimer(self)
         self.timer.setInterval(10000)
         self.timer.timeout.connect(self.refresh)
@@ -476,6 +496,9 @@ class NetworkDialog(QDialog):
         if self._overview_stacked == stacked:
             return
         self._overview_stacked = stacked
+        self.diag_button.setText("Диагностика" if stacked else "Запустить диагностику")
+        self.export_button.setText("Экспорт" if stacked else "Экспорт отчета")
+        self.tabs.setStyleSheet("QTabBar::tab { padding: 7px 6px; }" if stacked else "")
         for column in range(2):
             self.overview_layout.setColumnStretch(column, 0)
         self.overview_layout.addWidget(self.overview_left, 0, 0)
@@ -535,7 +558,20 @@ class NetworkDialog(QDialog):
         self._event_until = None
         self.refresh()
 
+    def _system_period_changed(self):
+        self.timer.setInterval(60000 if self.system_page.period.currentData() > 720 else 10000)
+        self.refresh()
+
     def focus_pulse(self, pulse, *, until=None):
+        if pulse.origin == "system":
+            self.system_page.focus(pulse.details)
+            self.tabs.setCurrentWidget(self.system_page)
+            self.refresh()
+            return
+        if pulse.origin == "sources":
+            self.tabs.setCurrentIndex(3)
+            self.refresh()
+            return
         self._event_until = until
         with QSignalBlocker(self.agent_filter), QSignalBlocker(self.category_filter), QSignalBlocker(self.event_period):
             self.agent_filter.setCurrentIndex(max(0, self.agent_filter.findData(pulse.agent or "")))
@@ -546,15 +582,17 @@ class NetworkDialog(QDialog):
 
     def _query(self):
         return (self.period.currentData(), self.event_period.currentData(),
-                self.agent_filter.currentData(), self.category_filter.currentData(), self._event_until)
+                self.agent_filter.currentData(), self.category_filter.currentData(), self._event_until,
+                self.system_page.period.currentData())
 
     def _load_history(self, query):
-        overview_minutes, event_minutes, agent, category, until = query
-        overview = self.history_fn(self.folder, hours=overview_minutes // 60)
+        overview_minutes, event_minutes, agent, category, until, system_hours = query
+        overview = self.history_fn(self.folder, hours=overview_minutes // 60, system_hours=system_hours)
         if event_minutes == overview_minutes and not agent and not category and until is None:
             return query, overview, overview
         filtered = self.history_fn(self.folder, hours=(event_minutes + 59) // 60,
-                                   minutes=event_minutes, agent=agent, category=category, now=until)
+                                   minutes=event_minutes, agent=agent, category=category, now=until,
+                                   include_system=False)
         return query, overview, filtered
 
     @Slot()
@@ -583,6 +621,8 @@ class NetworkDialog(QDialog):
     def render_history(self, data, filtered=None):
         filtered = data if filtered is None else filtered
         self._data = {"overview": data, "filtered_events": filtered["incidents"]}
+        self.system_page.render(data.get("system"), enabled=data["enabled"],
+                                stale=data["status"] in {"stale", "read_error"})
         with QSignalBlocker(self.enabled):
             self.enabled.setChecked(data["enabled"])
         latest = data.get("latest") or {}
@@ -739,19 +779,20 @@ class NetworkDialog(QDialog):
     def _format_diagnostics(report):
         config = report.get("configuration", {})
         tcp = report.get("system_tcp_counters", {})
-        adapters = config.get("adapter_counters") or {}
         lines = ["Счетчики TCP по системе"]
         for key, name in (("ipv4", "IPv4"), ("ipv6", "IPv6")):
             values = tcp.get(key) or {}
             lines.append(f'{name}: повторные передачи {_value(values.get("retransmitted_segments"))}, '
                          f'ошибки соединения {_value(values.get("connection_attempt_failures"))}')
         lines.extend(("", "Сетевые адаптеры"))
-        for key, label in (
-            ("interfaces", "Адаптеров с показаниями"),
-            ("receive_errors", "Ошибки приема"), ("send_errors", "Ошибки отправки"),
-            ("receive_discards", "Отброшено при приеме"), ("send_discards", "Отброшено при отправке"),
-        ):
-            lines.append(f"{label}: {_value(adapters.get(key))}")
+        interfaces = report.get("system_interfaces")
+        for key, interface in (interfaces or {}).items():
+            values = interface["counters"]
+            lines.append(f'{source_name(key, interface["kind"])}: '
+                         f'ошибки приема / отправки {values["rx_error"]} / {values["tx_error"]}, '
+                         f'отброшено {values["rx_drop"]} / {values["tx_drop"]}')
+        if not interfaces:
+            lines.append("Нет показаний интерфейсов")
         lines.extend(("", "Локальная конфигурация"))
         for key, label in (
             ("connected_interfaces", "Подключенные интерфейсы"),

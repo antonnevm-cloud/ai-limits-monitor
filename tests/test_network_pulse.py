@@ -62,7 +62,7 @@ def test_pulse_reads_retained_history_without_reopening_provider_logs(tmp_path):
     store_retained(tmp_path, sample, now=NOW)
     report = evidence()["incident_scan"]
     (tmp_path / "network-incidents-status.json").write_text(json.dumps(report), encoding="utf-8")
-    assert read_pulse(tmp_path, now=NOW).level == "green"
+    assert read_pulse(tmp_path, now=NOW).reason == "system_coverage"
     retain_incidents(tmp_path, {"incidents": [event(i) for i in range(6)]})
     assert read_pulse(tmp_path, now=NOW).level == "red"
-    assert read_pulse(tmp_path, now=NOW + timedelta(minutes=4)).reason == "stale"
+    assert read_pulse(tmp_path, now=NOW + timedelta(minutes=4)).level == "gray"

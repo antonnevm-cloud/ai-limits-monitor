@@ -50,7 +50,7 @@ def test_network_event_filter_export_and_passive_interval(tmp_path, monkeypatch)
     ]})
     window.focus_pulse(Pulse("yellow", "repeated", 3, "codex", "timeout"), until=now)
     query, overview, filtered = window._load_history(window._query())
-    assert query == (1440, 15, "codex", "timeout", now)
+    assert query == (1440, 15, "codex", "timeout", now, 24)
     window.render_history(overview, filtered)
     assert window.recent.rowCount() == 2 and window.events.rowCount() == 1
     window.events.selectRow(0)
@@ -61,4 +61,18 @@ def test_network_event_filter_export_and_passive_interval(tmp_path, monkeypatch)
     report = json.loads(dest.read_text(encoding="utf-8"))
     assert "filtered_events" in report and len(report["filtered_events"]) == 1
     assert str(tmp_path) not in dest.read_text(encoding="utf-8")
+    window.close()
+
+
+def test_system_pulse_opens_system_tab_and_source_gap_opens_sources(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    window = NetworkDialog(tmp_path)
+    monkeypatch.setattr(window, "refresh", lambda: None)
+    system = Pulse("red", "interface_rx", origin="system", details={"source": "synthetic"})
+    window.focus_pulse(system)
+    assert window.tabs.currentWidget() is window.system_page
+    window.system_page.render({"interfaces": [{"id": "synthetic", "kind": "physical", "status": 1}]}, enabled=True)
+    assert window.system_page.interface.currentData() == "synthetic"
+    window.focus_pulse(Pulse("gray", "system_coverage", origin="sources"))
+    assert window.tabs.tabText(window.tabs.currentIndex()) == "Источники"
     window.close()

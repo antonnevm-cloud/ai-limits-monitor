@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 TRANSPORT = frozenset({
@@ -21,6 +21,9 @@ class Pulse:
     agent: str | None = None
     category: str | None = None
     minutes: int = WINDOW_MINUTES
+    origin: str = "agents"
+    observed_at: str | None = None
+    details: dict | None = None
 
 
 def timestamp(value: str | None) -> datetime | None:
@@ -68,8 +71,7 @@ def _classify(events: list[tuple]) -> Pulse | None:
     return None
 
 
-def evaluate(snapshot: dict, *, now: datetime | None = None) -> Pulse:
-    now = now or datetime.now(timezone.utc)
+def _evaluate_agents(snapshot: dict, now: datetime) -> Pulse:
     latest = snapshot.get("latest")
     status = snapshot.get("status", "waiting")
     if status != "collecting":
@@ -117,3 +119,29 @@ def evaluate(snapshot: dict, *, now: datetime | None = None) -> Pulse:
     if current:
         return Pulse("gray", "isolated", len(current))
     return Pulse("green", "clear")
+
+
+def evaluate(snapshot: dict, *, now: datetime | None = None) -> Pulse:
+    now = now or datetime.now(timezone.utc)
+    agent = _evaluate_agents(snapshot, now)
+    latest = snapshot.get("latest") or {}
+    agent = replace(agent, observed_at=latest.get("observed_at"))
+    if snapshot.get("status") == "disabled":
+        return replace(agent, origin="sources")
+    if "system" not in snapshot:
+        return replace(agent, origin="sources") if agent.level == "gray" and not agent.events else agent
+    system = snapshot["system"]
+    observed = timestamp(system.get("observed_at"))
+    fresh = observed is not None and 0 <= (now - observed).total_seconds() <= max(
+        90, snapshot.get("interval_seconds", 30) * 3
+    )
+    rank = {"gray": 0, "green": 1, "yellow": 2, "red": 3}
+    if fresh and rank.get(system.get("level"), 0) >= 2 and rank[system["level"]] > rank[agent.level]:
+        return Pulse(system["level"], system["reason"], minutes=5, origin="system",
+                     observed_at=system["observed_at"], details=system)
+    if agent.level in {"red", "yellow"}:
+        return agent
+    if not fresh or system.get("level") != "green":
+        return Pulse("gray", system.get("reason", "system_coverage") if fresh else "system_coverage",
+                     origin="sources", observed_at=system.get("observed_at") or agent.observed_at, details=system)
+    return replace(agent, origin="sources") if agent.level == "gray" else agent

@@ -14,10 +14,13 @@ import sqlite3
 import sys
 import threading
 import time
+import zlib
 
 from .network_diagnostics import AGENTS, _verify_db, collect
+from .network_counters import system_sample
 from .network_incidents import CORRELATION_SECONDS, correlate, incident_report
 from .network_pulse import COOLDOWN_MINUTES, TRANSPORT, WINDOW_MINUTES, Pulse, evaluate, sample_status
+from . import network_system_history
 
 CONFIG_NAME = "network-monitor.json"
 DB_NAME = "network-history.sqlite3"
@@ -82,7 +85,8 @@ def _initialize_history(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def store_retained(folder: Path, sample: dict, *, now: datetime | None = None) -> None:
+def store_retained(folder: Path, sample: dict, *, now: datetime | None = None,
+                   system: dict | None = None, interval: int = DEFAULT_INTERVAL) -> None:
     stamp = datetime.fromisoformat(sample["observed_at"]).astimezone(timezone.utc)
     now = now or datetime.now(timezone.utc)
     hour = stamp.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
@@ -91,6 +95,10 @@ def store_retained(folder: Path, sample: dict, *, now: datetime | None = None) -
         with conn:
             conn.execute("INSERT INTO samples(observed_at,status,payload) VALUES (?,?,?)",
                          (sample["observed_at"], sample["status"], json.dumps(sample)))
+            if system is not None:
+                counters = {"observed_at": sample["observed_at"], **system}
+                network_system_history.save(conn, counters, interval=interval, now=now,
+                                            raw_days=RAW_DAYS, hourly_days=HOURLY_DAYS)
             for agent in AGENTS:
                 for family in ("ipv4", "ipv6"):
                     data = sample["agents"][agent][family]
@@ -171,18 +179,17 @@ def read_pulse(folder: Path, *, now: datetime | None = None) -> Pulse:
     now = now or datetime.now(timezone.utc)
     config = read_config(folder)
     if not config["enabled"]:
-        return Pulse("gray", "disabled")
+        return Pulse("gray", "disabled", origin="sources")
     path = folder / DB_NAME
     if not path.is_file():
-        return Pulse("gray", "waiting")
+        return Pulse("gray", "waiting", origin="sources")
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             _verify_db(conn, create=False)
             row = conn.execute("SELECT payload FROM samples ORDER BY id DESC LIMIT 1").fetchone()
             latest = json.loads(row[0]) if row else None
             status = sample_status(config, latest, now)
-            if status != "collecting":
-                return Pulse("gray", status)
+            system = network_system_history.read_health(conn)
             since = _iso(now - timedelta(minutes=WINDOW_MINUTES + COOLDOWN_MINUTES))
             categories = sorted(TRANSPORT)
             placeholders = ",".join("?" for _ in categories)
@@ -191,26 +198,27 @@ def read_pulse(folder: Path, *, now: datetime | None = None) -> Pulse:
                 f"SELECT observed_at, agent, category FROM network_incidents "
                 f"WHERE observed_at>=? AND category IN ({placeholders}) ORDER BY observed_at",
                 (since, *categories),
-            )]
+            )] if status == "collecting" else []
         return evaluate({"status": status, "latest": latest, "incidents": events,
-                         "incident_scan": _read_scan(folder)}, now=now)
+                         "incident_scan": _read_scan(folder), "system": system, **config}, now=now)
     except (OSError, sqlite3.Error, ValueError):
-        return Pulse("gray", "read_error")
+        return Pulse("gray", "read_error", origin="sources")
 
 
 def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
             now: datetime | None = None, agent: str = "", category: str = "",
-            minutes: int | None = None) -> dict:
+            minutes: int | None = None, system_hours: int | None = None, include_system: bool = True) -> dict:
     """Read bounded aggregated history. No scanning source logs and no writes."""
     if (not 1 <= hours <= 168 or not 1 <= incident_limit <= 200 or
-            (minutes is not None and not 1 <= minutes <= hours * 60)):
+            (minutes is not None and not 1 <= minutes <= hours * 60) or
+            (system_hours is not None and not 1 <= system_hours <= HOURLY_DAYS * 24)):
         raise ValueError("invalid network history limits")
     config = read_config(folder)
     path = folder / DB_NAME
     result = {"schema_version": 1, **config, "status": "disabled" if not config["enabled"] else "waiting",
               "latest": None, "last_success": None, "samples": 0, "hourly": [], "incidents": [],
               "event_count": 0,
-              "incident_scan": None, "interpretation": "TCP observations, not provider availability"}
+              "incident_scan": None, "system": None, "interpretation": "TCP observations, not provider availability"}
     if not path.is_file():
         return result
     now = now or datetime.now(timezone.utc)
@@ -259,7 +267,9 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
                         nearby.append(json.loads(observation[0]))
                 result["incidents"][index] = correlate([event], nearby)[0]
             result["incident_scan"] = _read_scan(folder)
-    except (OSError, sqlite3.Error, ValueError):
+            if include_system:
+                result["system"] = network_system_history.report(conn, now=now, hours=system_hours or hours)
+    except (OSError, sqlite3.Error, ValueError, zlib.error):
         result["status"] = "read_error"
         return result
     result["status"] = sample_status(config, result["latest"], now)
@@ -268,10 +278,11 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
 
 class NetworkCollector:
     """Optional worker, managed by BackendService; only one writer per data folder."""
-    def __init__(self, folder: Path, *, sample_fn=collect, incident_fn=incident_report):
+    def __init__(self, folder: Path, *, sample_fn=collect, incident_fn=incident_report, system_fn=system_sample):
         self.folder = folder
         self._sample_fn = sample_fn
         self._incident_fn = incident_fn
+        self._system_fn = system_fn
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.Lock()
@@ -302,13 +313,17 @@ class NetworkCollector:
                 if not acquired:
                     return
                 next_incidents = 0.0
+                key = None
                 while not self._stop.is_set():
                     config = read_config(self.folder)
                     if not config["enabled"]:
                         return
                     try:
                         sample = self._sample_fn()
-                        store_retained(self.folder, sample)
+                        if key is None:
+                            key = network_system_history.identity_key(self.folder / DB_NAME)
+                        system = self._system_fn(key)
+                        store_retained(self.folder, sample, system=system, interval=config["interval_seconds"])
                         if time.monotonic() >= next_incidents:
                             next_incidents = time.monotonic() + INCIDENT_REFRESH_SECONDS
                             # Scan only the latest hour; overlap covers restarts and pauses.

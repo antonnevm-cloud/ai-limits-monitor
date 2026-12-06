@@ -1,0 +1,294 @@
+"""System-counter tab in the native network dashboard."""
+from __future__ import annotations
+
+from datetime import datetime
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QSignalBlocker, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import (QComboBox, QFrame, QHeaderView, QHBoxLayout, QLabel, QScrollArea,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from .network_system import measurements
+from .qt_theme import COLORS
+
+REASONS = {
+    "retransmissions": "Рост повторных передач TCP",
+    "connection_failures": "Ошибки установления соединений",
+    "connection_resets": "Сбросы соединений",
+    "interface_rx": "Ошибки или отбрасывания при приеме",
+    "interface_tx": "Ошибки или отбрасывания при отправке",
+    "system_coverage": "Недостаточно системных данных",
+    "system_pending": "Ожидается повторное подтверждение",
+    "clear": "Без обнаруженных проблем",
+}
+KINDS = {"physical": "Физический", "virtual": "Виртуальный", "tunnel": "Туннель", "loopback": "Локальный"}
+OPERATIONS = {None: "Отсутствует", 1: "Работает", 2: "Отключен", 3: "Проверка",
+              4: "Неизвестно", 5: "Ожидание", 6: "Не присутствует", 7: "Нижний уровень недоступен"}
+TCP_FIELDS = {
+    "transmitted_segments": "Отправлено сегментов", "retransmitted_segments": "Повторные передачи",
+    "retransmission_ratio": "Доля повторных передач", "connection_attempt_failures": "Ошибки соединения",
+    "established_resets": "Сбросы соединений",
+}
+INTERFACE_FIELDS = {
+    "rx_packets": "Пакетов принято", "tx_packets": "Пакетов отправлено", "rx_error": "Ошибки приема",
+    "tx_error": "Ошибки отправки", "rx_drop": "Входящих отброшено", "tx_drop": "Исходящих отброшено",
+    "rx_discard_ratio": "Доля отброшенных при приеме",
+}
+PLOT_COLORS = ("#4d9dff", "#72cc8c", "#e7ae6a", "#b58cff")
+
+
+def source_name(key, kind=None):
+    if key in {"ipv4", "ipv6"}:
+        return "IPv" + key[-1]
+    return f"{KINDS.get(kind, 'Интерфейс')} · {key[:6]}" if key else "Недостаточно данных"
+
+
+def display_number(value, name):
+    if value is None:
+        return "нет данных"
+    if name.endswith("_ratio"):
+        return f"{value:.2%}".replace(".", ",")
+    return f"{value:,}".replace(",", " ")
+
+
+def health_text(health):
+    reason = REASONS.get(health.get("reason"), REASONS["system_coverage"])
+    source = health.get("source")
+    if not source:
+        return reason
+    fields = TCP_FIELDS if health.get("kind") == "tcp" else INTERFACE_FIELDS
+    metric_names = {
+        "retransmissions": ("retransmitted_segments", "retransmission_ratio"),
+        "connection_failures": ("connection_attempt_failures",),
+        "connection_resets": ("established_resets",),
+        "interface_rx": ("rx_error", "rx_drop"), "interface_tx": ("tx_error", "tx_drop"),
+    }
+    counts = health.get("evidence") or {}
+    values = " · ".join(f"{fields[name]}: {display_number(counts.get(name), name)}"
+                        for name in metric_names.get(health["reason"], ()))
+    suffix = " · Проверяем восстановление" if health.get("recovering") else ""
+    return f"{reason} · {source_name(source, health.get('kind'))} · За 5 мин: {values}{suffix}"
+
+
+def _table(headers):
+    table = QTableWidget(0, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table.setAlternatingRowColors(True)
+    table.verticalHeader().hide()
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    return table
+
+
+def _fill(table, rows):
+    table.setRowCount(len(rows))
+    for r, row in enumerate(rows):
+        for c, value in enumerate(row):
+            item = QTableWidgetItem(str(value))
+            item.setToolTip(item.text())
+            table.setItem(r, c, item)
+
+
+class SystemTrend(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(190)
+        self.rows = []
+        self.fields = {}
+        self.bucket_hours = 1
+
+    def set_series(self, rows, key, bucket_hours):
+        self.rows = [(datetime.fromisoformat(r["observed_at"]), r["sources"].get(key)) for r in rows]
+        self.fields = ({
+            "retransmitted_segments": "Повторные передачи", "connection_attempt_failures": "Ошибки",
+            "established_resets": "Сбросы",
+        } if key in {"ipv4", "ipv6"} else {
+            "rx_error": "Ошибки приема", "tx_error": "Ошибки отправки",
+            "rx_drop": "Отброшено на входе", "tx_drop": "Отброшено на выходе",
+        })
+        self.bucket_hours = bucket_hours
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = painter.font()
+        font.setPointSizeF(8.5)
+        painter.setFont(font)
+        painter.fillRect(self.rect(), QColor(COLORS["panel"]))
+        painter.setPen(QColor(COLORS["muted"]))
+        known = [r for _, r in self.rows if r]
+        if not known:
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "За этот период данных нет")
+            return
+        first, last = self.rows[0][0], self.rows[-1][0]
+        span = max(self.bucket_hours * 3600, (last - first).total_seconds())
+        peak = max(1, max(row["counts"].get(field, 0) for row in known for field in self.fields))
+        area = QRectF(56, 13, max(1, self.width() - 70), max(1, self.height() - 48))
+        for factor in (0, 0.5, 1):
+            y = area.bottom() - area.height() * factor
+            painter.setPen(QColor(COLORS["border_soft"]))
+            painter.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+            painter.setPen(QColor(COLORS["muted"]))
+            painter.drawText(QPointF(3, y + 3), f"{peak * factor:.0f}")
+        for color, field in zip(PLOT_COLORS, self.fields):
+            painter.setPen(QPen(QColor(color), 2))
+            previous = None
+            for when, row in self.rows:
+                if row is None:
+                    previous = None
+                    continue
+                x = area.left() + area.width() * (when - first).total_seconds() / span
+                y = area.bottom() - area.height() * row["counts"].get(field, 0) / peak
+                point = QPointF(x, y)
+                complete = row["seconds"] >= self.bucket_hours * 3420
+                if complete and previous and (when - previous[0]).total_seconds() == self.bucket_hours * 3600:
+                    painter.drawLine(previous[1], point)
+                painter.drawEllipse(point, 2, 2)
+                previous = (when, point) if complete else None
+        painter.setPen(QColor(COLORS["muted"]))
+        painter.drawText(QPointF(area.left(), area.bottom() + 19), first.astimezone().strftime("%d.%m %H:%M"))
+        end = last.astimezone().strftime("%d.%m %H:%M")
+        if first != last:
+            painter.drawText(QPointF(area.right() - painter.fontMetrics().horizontalAdvance(end),
+                                     area.bottom() + 19), end)
+
+
+class SystemPage(QScrollArea):
+    period_changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        root = QWidget()
+        self.setWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+        self.data = {}
+        self.selected = None
+        self.status = QLabel()
+        self.status.setObjectName("PageTitle")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.evidence = QLabel()
+        self.evidence.setObjectName("Muted")
+        self.evidence.setWordWrap(True)
+        layout.addWidget(self.evidence)
+        self.controls = QHBoxLayout()
+        self.interface = QComboBox()
+        self.interface.setAccessibleName("Интерфейс или семейство TCP")
+        self.interface.currentIndexChanged.connect(self._display)
+        self.controls.addWidget(self.interface, 1)
+        self.period = QComboBox()
+        for title, hours in (("24 часа", 24), ("7 дней", 168), ("30 дней", 720), ("365 дней", 8760)):
+            self.period.addItem(title, hours)
+        self.period.setAccessibleName("Период системы")
+        self.period.currentIndexChanged.connect(lambda: self.period_changed.emit())
+        self.controls.addWidget(self.period)
+        self.window = QComboBox()
+        for value in (5, 15, 60):
+            self.window.addItem(f"{value} мин", str(value))
+        self.window.setAccessibleName("Интервал сравнения")
+        self.window.currentIndexChanged.connect(self._display)
+        self.controls.addWidget(self.window)
+        layout.addLayout(self.controls)
+        self.trend = SystemTrend()
+        layout.addWidget(self.trend)
+        self.legend = QLabel()
+        self.legend.setWordWrap(True)
+        layout.addWidget(self.legend)
+        self.coverage = QLabel()
+        self.coverage.setObjectName("Muted")
+        self.coverage.setWordWrap(True)
+        layout.addWidget(self.coverage)
+        self.metrics = _table(("Показатель", "Текущий период", "Предыдущий", "В минуту"))
+        self.metrics.setMinimumHeight(190)
+        layout.addWidget(self.metrics)
+        layout.addWidget(QLabel("Интерфейсы и недавние изменения"))
+        self.changes = _table(("Время", "Интерфейс", "Состояние", "Изменение"))
+        self.changes.setMinimumHeight(150)
+        layout.addWidget(self.changes)
+        layout.addWidget(QLabel("Общесистемные предупреждения"))
+        self.alerts = _table(("Время", "Уровень", "Причина", "Источник"))
+        self.alerts.setMinimumHeight(130)
+        layout.addWidget(self.alerts)
+
+    def focus(self, details):
+        self.selected = (details or {}).get("source")
+        if self.selected:
+            option = self.interface.findData(self.selected)
+            if option != -1:
+                self.interface.setCurrentIndex(option)
+
+    def render(self, data, *, enabled, stale=False):
+        self.data = data or {}
+        health = self.data.get("health") or {}
+        self.evidence.hide()
+        if not enabled:
+            self.status.setText("Сбор выключен. Показана сохраненная история.")
+        elif stale:
+            self.status.setText("Системные данные устарели. Показана сохраненная история.")
+        else:
+            summary = health_text(health)
+            if health.get("source"):
+                name = source_name(health["source"], health.get("kind"))
+                severity = "Серьезная проблема" if health["level"] == "red" else "Предупреждение"
+                self.status.setText(f"{severity} · {name}")
+                self.evidence.setText(summary)
+                self.evidence.show()
+            else:
+                self.status.setText(summary)
+        name = self.selected or self.interface.currentData() or "ipv4"
+        sources = {"ipv4": "tcp", "ipv6": "tcp"}
+        sources.update({row["id"]: row["kind"] for row in self.data.get("interfaces", [])})
+        for entry in self.data.get("series", []):
+            for key, source in entry["sources"].items():
+                sources.setdefault(key, source["kind"])
+        with QSignalBlocker(self.interface):
+            self.interface.clear()
+            for key, kind in sources.items():
+                self.interface.addItem(source_name(key, kind), key)
+            self.interface.setCurrentIndex(max(0, self.interface.findData(name)))
+        self.selected = None
+        self._display()
+        changes = [
+            (self._time(item["observed_at"]), source_name(item["interface"], item["kind"]),
+             OPERATIONS.get(item["after"], "Неизвестно"), OPERATIONS.get(item["before"], "Неизвестно"))
+            for item in self.data.get("changes", [])
+        ]
+        changes.extend(("последний замер", source_name(item["id"], item["kind"]),
+                        OPERATIONS.get(item["status"], "Неизвестно"), "") for item in self.data.get("interfaces", []))
+        _fill(self.changes, changes)
+        _fill(self.alerts, [(self._time(item["observed_at"]),
+                             {"green": "Восстановление", "yellow": "Предупреждение", "red": "Серьезная проблема"}[item["level"]],
+                             REASONS.get(item["reason"], item["reason"]), source_name(item.get("source"), item.get("kind"))
+                             if item.get("source") else "")
+                            for item in self.data.get("alerts", [])])
+
+    @staticmethod
+    def _time(stamp):
+        return datetime.fromisoformat(stamp).astimezone().strftime("%d.%m %H:%M:%S")
+
+    def _display(self):
+        key = self.interface.currentData()
+        self.trend.set_series(self.data.get("series", []), key, self.data.get("series_hours", 1))
+        self.legend.setText(" · ".join(f'<span style="color:{color}">{label}</span>'
+                                     for color, label in zip(PLOT_COLORS, self.trend.fields.values())))
+        pair = self.data.get("windows", {}).get(self.window.currentData(), {})
+        current = pair.get("current", {}).get(key)
+        previous = pair.get("previous", {}).get(key)
+        values = measurements(current) if current else {}
+        past = measurements(previous) if previous else {}
+        fields = TCP_FIELDS if key in {"ipv4", "ipv6"} else INTERFACE_FIELDS
+        self.coverage.setText(
+            f'В текущем интервале измерено {current["seconds"] / 60:.1f} мин. '
+            "Неполные интервалы на графике показаны точками." if current else "В текущем интервале нет замера."
+        )
+        _fill(self.metrics, [
+            (label, display_number(values.get(name), name), display_number(past.get(name), name),
+             f'{values[name] * 60 / current["seconds"]:.1f}'.replace(".", ",")
+             if current and current["seconds"] and name in values and not name.endswith("_ratio") else "—")
+            for name, label in fields.items()
+        ])

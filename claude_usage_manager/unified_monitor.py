@@ -17,7 +17,7 @@ from .backend import BackendService
 from .integrated_analytics import IntegratedAnalyticsWindow
 from .backend_client import existing_backend_available, read_monitor_data, request_backend_refresh
 from .dashboard import Dashboard
-from .network_dialog import AGENT_NAMES, NetworkDialog, _Task, pulse_caption
+from .network_dialog import AGENT_NAMES, NetworkDialog, _Task, pulse_caption, pulse_tooltip
 from .network_pulse import Pulse, timestamp
 from .network_service import read_pulse
 from .qt_gui import apply_windows_dark_frame
@@ -56,8 +56,15 @@ class PulseButton(QPushButton):
             agent = AGENT_NAMES.get(pulse.agent, pulse.agent)
             details = f"{pulse.events} за {pulse.minutes} мин"
             self._short_caption = f"Сеть · {agent}: {details}" if agent else f"Сеть · {details}"
-        self.setToolTip(self._caption)
-        self.setAccessibleName(self._caption)
+        if pulse.origin == "system":
+            short = {"retransmissions": "Рост повторов TCP", "interface_rx": "Ошибки интерфейса",
+                     "interface_tx": "Ошибки интерфейса"}
+            self._short_caption = "Сеть · " + short.get(pulse.reason, "Проблема соединений")
+        elif pulse.level == "green":
+            self._short_caption = "Сеть · Без проблем"
+        detail = pulse_tooltip(pulse)
+        self.setToolTip(detail)
+        self.setAccessibleName(detail.split("\n", 1)[0])
         pixmap = QPixmap(12, 12)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
@@ -211,7 +218,7 @@ class UnifiedMonitorWindow(MonitorWindow):
             self._notice_pulse = None
 
     def _open_pulse(self):
-        pulse = self._pulse if self._pulse.events else None
+        pulse = self._pulse if self._pulse.events or self._pulse.origin in {"system", "sources"} else None
         self.open_network(pulse=pulse)
 
     def open_settings(self) -> None:
