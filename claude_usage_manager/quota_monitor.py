@@ -230,6 +230,11 @@ class ProviderIcon(QLabel):
 _COMMAND_GLYPHS = {
     'refresh': ('#8ED9CB', '<path d="M16 8a6.2 6.2 0 1 0 .2 4.5M16.5 3.5v5h-5"/>'),
     'analytics': ('#94C3FF', '<path d="M3 16.5h14M5.5 12v-2.5M10 12V4M14.5 12V7"/>'),
+    'overview': ('#C5CFDE', '<path d="M2.5 9.5 10 3l7.5 6.5M4.5 8v9h4v-5h3v5h4V8"/>'),
+    'limits': ('#C5CFDE', '<path d="m3 7 7-4 7 4-7 4-7-4Zm0 3.5 7 4 7-4m-14 3.5 7 4 7-4"/>'),
+    'network': ('#C5CFDE', '<path d="m9 7-4 6m6-6 4 6M7 15h6"/><circle cx="10" cy="5" r="2"/>'
+                           '<circle cx="4" cy="15" r="2"/><circle cx="16" cy="15" r="2"/>'),
+    'settings': ('#C5CFDE', '<path d="M4 5h12M4 10h12M4 15h12"/><path d="M7 3v4m6 1v4m-4 1v4"/>'),
     'menu': ('#C5CFDE', '<g fill="#C5CFDE" stroke="none"><circle cx="3.5" cy="10" r="1.65"/>'
                           '<circle cx="10" cy="10" r="1.65"/><circle cx="16.5" cy="10" r="1.65"/></g>'),
     'hide': ('#B0BDCC', '<path d="M4 13.5h12"/>'),

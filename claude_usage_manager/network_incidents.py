@@ -37,6 +37,8 @@ SIGNALS = (
     ("disconnected", ("stream disconnected", "websocket disconnected", "websocket connection closed",
                       "connection closed unexpectedly", "connection dropped", "broken pipe")),
     ("reconnect", ("reconnecting", "reconnect attempt")),
+    ("http_401", ("http 401", "http/1.1 401", "http/2 401", "status code: 401",
+                  "status code 401", "status: 401", "status=401", "401 unauthorized")),
     ("http_403", ("http 403", "http/1.1 403", "http/2 403", "status code: 403", "status code 403", "status: 403", "status=403", "403 forbidden")),
     ("http_429", ("http 429", "http/1.1 429", "http/2 429", "status code: 429", "status code 429", "status: 429", "status=429", "429 too many requests")),
     ("http_500", ("http 500", "http/1.1 500", "http/2 500", "status code: 500", "status code 500", "status: 500", "status=500", "500 internal server error")),
@@ -59,6 +61,7 @@ HEADER = re.compile(
     re.I,
 )
 ERROR_LEVELS = {"error", "warn", "warning", "fatal"}
+CLASSIFICATION_ORDER = sorted(SIGNALS, key=lambda signal: not signal[0].startswith("http_"))
 
 
 def _stamp(value: str) -> datetime:
@@ -73,7 +76,7 @@ def _iso(value: datetime) -> str:
 
 def classify(message: str) -> str | None:
     text = message.lower()
-    for category, needles in SIGNALS:
+    for category, needles in CLASSIFICATION_ORDER:
         if any(needle in text for needle in needles):
             return category
     return None

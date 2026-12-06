@@ -5,16 +5,26 @@ from datetime import datetime
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
-                               QPlainTextEdit, QPushButton, QTabWidget, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget, QHeaderView)
+from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, Slot
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QScrollArea,
+                               QSizePolicy, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
+                               QWidget, QHeaderView)
 
 from .network_diagnostics import AGENTS
 from .network_local import diagnostic_snapshot
-from .network_service import history, read_config, write_config
+from .network_incidents import SIGNALS
+from .network_pulse import Pulse, TRANSPORT
+from .network_service import HOURLY_DAYS, RAW_DAYS, history, read_config, write_config
+from .qt_theme import build_stylesheet
+from .toggle_switch import ToggleSwitch
 
 AGENT_NAMES = dict(zip(AGENTS, ("Claude", "Codex", "Grok", "Antigravity")))
+SOURCE_NAMES = {
+    "claude_desktop_main": "Claude Desktop", "claude_code": "Claude Code",
+    "codex_logs_2": "Codex", "grok_unified_log": "Grok Build", "antigravity_main": "Antigravity",
+}
 STATUS = {
     "disabled": "Выключен", "waiting": "Ожидает первого замера",
     "collecting": "Есть свежий замер", "stale": "Данные устарели",
@@ -22,23 +32,84 @@ STATUS = {
     "available": "Доступен", "unavailable": "Недоступен", "not_configured": "Не подключен",
     "unsupported_format": "Формат не поддержан", "unsupported_schema": "Схема не поддержана",
     "clock_mismatch": "Расхождение времени",
+    "recent": "Недавние записи",
+    "partial_tail": "Прочитан конец журнала", "unsupported": "Нет поддержки",
+    "sample_unavailable": "Замер недоступен",
 }
 CATEGORIES = {
     "dns": "DNS", "timeout": "Таймаут", "connection_reset": "Сброс соединения",
     "connection_refused": "Отказ в соединении", "tls": "TLS",
     "disconnected": "Разрыв соединения", "reconnect": "Переподключение",
 }
+for category, _ in SIGNALS:
+    if category.startswith("http_"):
+        CATEGORIES[category] = "HTTP " + category.removeprefix("http_")
+
+PULSE_LABELS = {
+    "disabled": "Сбор выключен", "waiting": "Недостаточно данных",
+    "stale": "Данные устарели", "read_error": "История недоступна",
+    "partial": "Частичное покрытие", "coverage": "Недостаточно данных",
+    "sample_unavailable": "Замер недоступен",
+    "clear": "Без обнаруженных проблем",
+}
+
+
+def pulse_caption(pulse: Pulse) -> str:
+    if pulse.reason in PULSE_LABELS:
+        return PULSE_LABELS[pulse.reason] + (f" · {pulse.events} событий" if pulse.events else "")
+    count = f"{pulse.events} за {pulse.minutes} мин"
+    if pulse.agent:
+        name = AGENT_NAMES.get(pulse.agent, pulse.agent)
+        category = CATEGORIES.get(pulse.category, "сетевые события")
+        return f"{name}: {category.lower()}, {count}"
+    return f"Сетевые события: {count}"
+
+
+def _label(text, name=""):
+    label = QLabel(text)
+    if name:
+        label.setObjectName(name)
+    return label
+
+
+def _card(title=None):
+    frame = QFrame()
+    frame.setObjectName("ContentPanel")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(14, 11, 14, 11)
+    layout.setSpacing(8)
+    if title:
+        layout.addWidget(_label(title, "NetworkCardTitle"))
+    return frame, layout
+
+
+def _scroll(widget):
+    scroll = QScrollArea()
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(widget)
+    return scroll
+
+
+def _event_type(category):
+    if category in TRANSPORT:
+        return "Транспорт"
+    if category == "http_429":
+        return "Лимит запросов"
+    if category in {"http_401", "http_403"}:
+        return "Доступ"
+    return "Ответ сервиса"
 
 
 def _value(value):
     return "нет данных" if value is None else str(value)
 
 
-def _local_time(value):
+def _local_time(value, pattern="%d.%m %H:%M:%S"):
     if not value:
         return "нет данных"
     try:
-        return datetime.fromisoformat(value).astimezone().strftime("%d.%m %H:%M:%S")
+        return datetime.fromisoformat(value).astimezone().strftime(pattern)
     except (ValueError, TypeError):
         return "нет данных"
 
@@ -51,7 +122,9 @@ def _fill(table, rows):
     table.setRowCount(len(rows))
     for r, row in enumerate(rows):
         for c, value in enumerate(row):
-            table.setItem(r, c, QTableWidgetItem(_value(value)))
+            item = QTableWidgetItem(_value(value))
+            item.setToolTip(item.text())
+            table.setItem(r, c, item)
 
 
 def _table(headers):
@@ -86,14 +159,19 @@ class _Task(QRunnable):
 
 
 class _Trend(QWidget):
-    """Hourly mean established IPv4 counts; missing hours remain gaps."""
+    """Hourly means for the selected address family, with gaps for missing samples."""
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(160)
+        self.setMinimumHeight(196)
         self.rows = []
+        self.family = "ipv4"
 
     def set_rows(self, rows):
-        self.rows = [r for r in rows if r["family"] == "ipv4"]
+        self.rows = rows
+        self.update()
+
+    def set_family(self, family):
+        self.family = family
         self.update()
 
     def paintEvent(self, event):
@@ -102,23 +180,29 @@ class _Trend(QWidget):
         from .qt_theme import COLORS
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = painter.font()
+        font.setPointSizeF(8.5)
+        painter.setFont(font)
         painter.fillRect(self.rect(), QColor(COLORS["panel"]))
-        known = [r for r in self.rows if r["known"]]
+        rows = [r for r in self.rows if r["family"] == self.family]
+        known = [r for r in rows if r["known"]]
         if not known:
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Нет почасовых данных")
             return
-        times = sorted({datetime.fromisoformat(r["hour"]).timestamp() for r in self.rows})
+        times = sorted({datetime.fromisoformat(r["hour"]).timestamp() for r in rows})
         first, last = times[0], times[-1]
         span = max(3600, last-first)
         peak = max(1, max(r["established_sum"]/r["known"] for r in known))
         area = QRectF(42, 12, max(1,self.width()-60), max(1,self.height()-55))
-        painter.setPen(QPen(QColor(COLORS["border"]), 1))
-        painter.drawLine(area.bottomLeft(), area.bottomRight())
-        painter.setPen(QColor(COLORS["muted"]))
-        painter.drawText(QPointF(4, area.top()+11), f"{peak:.0f}")
-        painter.drawText(QPointF(4, area.bottom()), "0")
-        colors = ("#D6A675", "#79B8D1", "#A8BE86", "#C7A2D5")
+        for step in range(5):
+            ratio = step / 4
+            y = area.bottom() - area.height() * ratio
+            painter.setPen(QPen(QColor(COLORS["border_soft"]), 1))
+            painter.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+            painter.setPen(QColor(COLORS["muted"]))
+            painter.drawText(QPointF(4, y + 4), f"{peak * ratio:.1f}".removesuffix(".0"))
+        colors = ("#4d9dff", "#72cc8c", "#b58cff", "#efad69")
         for index, agent in enumerate(AGENTS):
             painter.setPen(QPen(QColor(colors[index]), 2))
             painter.drawText(QPointF(42+index*max(80, (self.width()-42)/4), self.height()-8), AGENT_NAMES[agent])
@@ -132,11 +216,16 @@ class _Trend(QWidget):
                 painter.drawEllipse(point, 2, 2)
                 previous = (ts, point)
         painter.setPen(QColor(COLORS["muted"]))
-        ticks = [(first, area.left())]
-        if last > first:
-            ticks.append((last, max(area.left(), area.right()-100)))
-        for ts, x in ticks:
-            painter.drawText(QPointF(x, area.bottom()+17), datetime.fromtimestamp(ts).strftime("%d.%m %H:%M"))
+        label_width = painter.fontMetrics().horizontalAdvance("00.00 00:00")
+        count = max(2, int(area.width() // (label_width + 25)))
+        for index in range(count if last > first else 1):
+            ratio = index / (count - 1)
+            stamp = first + (last - first) * ratio
+            label = datetime.fromtimestamp(stamp).strftime("%d.%m %H:%M")
+            label_width = painter.fontMetrics().horizontalAdvance(label)
+            x = max(area.left(), min(area.left() + area.width() * ratio - label_width / 2,
+                                     self.width() - label_width))
+            painter.drawText(QPointF(x, area.bottom()+17), label)
 
 
 class NetworkDialog(QDialog):
@@ -147,50 +236,191 @@ class NetworkDialog(QDialog):
         self.diagnostic_fn = diagnostic_fn
         self._worker = None
         self._diagnostic_worker = None
+        self._data = {}
+        self._diagnostics = None
+        self._events = []
+        self._overview_rows = []
+        self._event_until = None
         self.setWindowTitle("Сеть - AI Limits Monitor")
-        self.resize(930, 650)
+        self.resize(1220, 800)
+        self.setObjectName("NetworkPage")
+        self.setStyleSheet(build_stylesheet() + """
+            QDialog#NetworkPage, QWidget#NetworkPage { background: #11151d; }
+            QLabel#NetworkCardTitle { font-size: 13pt; font-weight: 650; }
+            QLabel#MetricValue { font-size: 13pt; }
+            QPushButton#NetworkPrimary { background: #2866b1; border-color: #347acf; }
+            QPushButton#NetworkPrimary:hover { background: #347acf; }
+            QPushButton#NetworkPrimary:disabled { background: #26323e; }
+            QScrollArea { background: transparent; }
+            QSpinBox { background: #222d38; border: 1px solid #374553; border-radius: 5px; padding: 4px; }
+            QTabWidget::pane { border: 0; border-top: 1px solid #374553; }
+            QTabBar::tab { background: transparent; padding: 7px 12px; margin-right: 3px; }
+            QTabBar::tab:selected { background: #224b78; border-bottom: 2px solid #4d9dff; border-radius: 4px; }
+            QTabBar::tab:hover:!selected { background: #222f3e; }
+        """)
         root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(12)
         header = QHBoxLayout()
-        self.enabled = QCheckBox("Включить пассивный сбор")
-        self.enabled.setChecked(read_config(folder)["enabled"])
+        header.setSpacing(16)
+        heading = QVBoxLayout()
+        heading.addWidget(_label("Сетевая диагностика", "AppTitle"))
+        subtitle = _label("Локальная история соединений и ошибок из технических журналов.", "Subtitle")
+        subtitle.setWordWrap(True)
+        heading.addWidget(subtitle)
+        actions = QHBoxLayout()
+        self.diag_button = QPushButton("Запустить диагностику")
+        self.diag_button.setObjectName("NetworkPrimary")
+        self.diag_button.clicked.connect(self._diagnose)
+        actions.addWidget(self.diag_button)
+        self.export_button = QPushButton("Экспорт отчета")
+        self.export_button.clicked.connect(self._export)
+        actions.addWidget(self.export_button)
+        actions.addStretch()
+        heading.addLayout(actions)
+        header.addLayout(heading, 2)
+
+        switch_card, switch_layout = _card()
+        switch_row = QHBoxLayout()
+        switch_row.addWidget(_label("Пассивный сбор", "NetworkCardTitle"), 1)
+        config = read_config(folder)
+        self.enabled = ToggleSwitch(config["enabled"])
+        self.enabled.setAccessibleName("Пассивный сбор")
         self.enabled.toggled.connect(self._toggle)
-        self.period = QComboBox()
-        for label, hours in (("1 час", 1), ("24 часа", 24), ("7 дней", 168)):
-            self.period.addItem(label, hours)
-        self.period.setCurrentIndex(1)
-        self.period.currentIndexChanged.connect(self.refresh)
-        self.refresh_button = QPushButton("Обновить")
-        self.refresh_button.clicked.connect(self.refresh)
-        header.addWidget(self.enabled)
-        header.addStretch()
-        header.addWidget(QLabel("Период"))
-        header.addWidget(self.period)
-        header.addWidget(self.refresh_button)
+        switch_row.addWidget(self.enabled)
+        switch_layout.addLayout(switch_row)
+        hint = _label("Данные хранятся на этом компьютере.", "Muted")
+        hint.setWordWrap(True)
+        switch_layout.addWidget(hint)
+        header.addWidget(switch_card, 1)
         root.addLayout(header)
-        self.status = QLabel("Пассивное наблюдение. Без запросов к провайдерам.")
+
+        self.metric_grid = QGridLayout()
+        self.metric_grid.setSpacing(10)
+        self.metric_cards = []
+        self.metrics = {}
+        for key, title in (("state", "Состояние"), ("sources", "Источники"),
+                           ("last", "Последний успешный замер"), ("events", "События за период")):
+            card, layout = _card()
+            label = _label(title, "MetricLabel")
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            value = _label("нет данных", "MetricValue")
+            value.setWordWrap(True)
+            layout.addWidget(value)
+            self.metric_cards.append(card)
+            self.metrics[key] = value
+        root.addLayout(self.metric_grid)
+        self.status = _label("", "StatusText")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
-        tabs = QTabWidget()
-        root.addWidget(tabs, 1)
+
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
         overview = QWidget()
-        layout = QVBoxLayout(overview)
+        self.overview_layout = QGridLayout(overview)
+        self.overview_layout.setContentsMargins(0, 12, 0, 0)
+        self.overview_layout.setSpacing(12)
+        self.overview_left = QWidget()
+        left = QVBoxLayout(self.overview_left)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(12)
+
+        chart_card, layout = _card()
+        chart_header = QHBoxLayout()
+        chart_title = _label("TCP-соединения по агентам", "NetworkCardTitle")
+        chart_title.setWordWrap(True)
+        chart_header.addWidget(chart_title, 1)
+        self.period = QComboBox()
+        for title, minutes in (("1 час", 60), ("24 часа", 1440), ("7 дней", 10080)):
+            self.period.addItem(title, minutes)
+        self.period.setCurrentIndex(1)
+        self.period.setAccessibleName("Период истории и событий")
+        self.period.currentIndexChanged.connect(self.refresh)
+        chart_header.addWidget(self.period)
+        layout.addLayout(chart_header)
+        chart_options = QHBoxLayout()
+        chart_hint = _label("Почасовое среднее установленных соединений", "Muted")
+        chart_hint.setWordWrap(True)
+        chart_options.addWidget(chart_hint, 1)
+        family = QComboBox()
+        family.setAccessibleName("Версия интернет-протокола")
+        family.addItem("IPv4", "ipv4")
+        family.addItem("IPv6", "ipv6")
+        chart_options.addWidget(family)
+        layout.addLayout(chart_options)
+        self.trend = _Trend()
+        family.currentIndexChanged.connect(lambda: self.trend.set_family(family.currentData()))
+        layout.addWidget(self.trend, 1)
+        left.addWidget(chart_card, 2)
+
+        recent_card, layout = _card()
+        recent_header = QHBoxLayout()
+        recent_header.addWidget(_label("Последние события", "NetworkCardTitle"), 1)
+        all_events = QPushButton("Все события")
+        all_events.clicked.connect(lambda: self.tabs.setCurrentWidget(self.event_page))
+        recent_header.addWidget(all_events)
+        layout.addLayout(recent_header)
+        self.recent = _table(("Время", "Агент", "Категория", "Тип"))
+        self.recent.setMinimumHeight(200)
+        self.recent.cellDoubleClicked.connect(self._open_recent)
+        layout.addWidget(self.recent, 1)
+        left.addWidget(recent_card, 1)
+
+        self.overview_right = QWidget()
+        right = QVBoxLayout(self.overview_right)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(12)
+        source_card, layout = _card("Покрытие источников")
+        self.coverage_summary = _table(("Источник", "Состояние"))
+        self.coverage_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self.coverage_summary)
+        right.addWidget(source_card)
+        settings_card, layout = _card("Конфигурация")
+        form = QFormLayout()
+        self.interval = QSpinBox()
+        self.interval.setRange(15, 300)
+        self.interval.setSuffix(" сек")
+        self.interval.setValue(config["interval_seconds"])
+        self.interval.editingFinished.connect(self._save_interval)
+        form.addRow("Интервал сбора", self.interval)
+        form.addRow("Замеры и события", QLabel(f"{RAW_DAYS} дней"))
+        form.addRow("Почасовые агрегаты", QLabel(f"{HOURLY_DAYS} дней"))
+        layout.addLayout(form)
+        right.addWidget(settings_card)
+        info_card, layout = _card("Что сохраняется")
+        info = _label("Время замеров, количество соединений и категории событий. "
+                      "В исходном виде журналы и содержимое трафика не сохраняются.", "Muted")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        right.addWidget(info_card)
+        right.addStretch()
+        self.overview_scroll = _scroll(overview)
+        self.tabs.addTab(self.overview_scroll, "Обзор")
+        self._overview_stacked = None
+        self._reflow()
+
+        hourly = QWidget()
+        layout = QVBoxLayout(hourly)
+        layout.addWidget(_label("Почасовые наблюдения", "PageTitle"))
+        self.history_status = _label("", "Muted")
+        layout.addWidget(self.history_status)
+        self.hourly = _table(("Час", "Агент", "Протокол", "Замеры", "Известно", "Среднее", "Мин.", "Макс."))
+        self.hourly.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.hourly)
+        self.tabs.addTab(hourly, "История")
+
+        sources = QWidget()
+        layout = QVBoxLayout(sources)
         layout.addWidget(QLabel("Последний снимок TCP-соединений"))
         self.agents = _table(("Агент", "Процессы", "IPv4 установлено", "IPv6 установлено", "IPv4 loopback"))
         layout.addWidget(self.agents)
         layout.addWidget(QLabel("Покрытие источников диагностических журналов"))
         self.coverage = _table(("Источник", "Состояние", "Последняя запись", "Совпадения"))
         layout.addWidget(self.coverage)
-        tabs.addTab(overview, "Обзор")
-        hourly = QWidget()
-        layout = QVBoxLayout(hourly)
-        layout.addWidget(QLabel("Почасовые наблюдения. Среднее только по известным снимкам."))
-        layout.addWidget(QLabel("IPv4: среднее число установленных соединений по часам"))
-        self.trend = _Trend()
-        layout.addWidget(self.trend)
-        self.hourly = _table(("Час", "Агент", "Протокол", "Замеры", "Известно", "Среднее", "Мин.", "Макс."))
-        layout.addWidget(self.hourly)
-        tabs.addTab(hourly, "История")
+
         incidents = QWidget()
+        self.event_page = incidents
         layout = QVBoxLayout(incidents)
         line = QHBoxLayout()
         line.addWidget(QLabel("Агент"))
@@ -198,28 +428,69 @@ class NetworkDialog(QDialog):
         self.agent_filter.addItem("Все", "")
         for key, name in AGENT_NAMES.items():
             self.agent_filter.addItem(name, key)
-        self.agent_filter.currentIndexChanged.connect(self._render_incidents)
+        self.agent_filter.currentIndexChanged.connect(self._change_event_filter)
         line.addWidget(self.agent_filter)
+        line.addWidget(QLabel("Категория"))
+        self.category_filter = QComboBox()
+        self.category_filter.addItem("Все", "")
+        for key, name in CATEGORIES.items():
+            self.category_filter.addItem(name, key)
+        self.category_filter.currentIndexChanged.connect(self._change_event_filter)
+        line.addWidget(self.category_filter)
+        line.addWidget(QLabel("Период"))
+        self.event_period = QComboBox()
+        self.event_period.addItem("15 минут", 15)
+        self.event_period.addItem("20 минут", 20)
+        for index in range(self.period.count()):
+            self.event_period.addItem(self.period.itemText(index), self.period.itemData(index))
+        self.event_period.setCurrentIndex(self.event_period.findData(self.period.currentData()))
+        self.event_period.currentIndexChanged.connect(self._change_event_filter)
+        line.addWidget(self.event_period)
         line.addStretch()
         layout.addLayout(line)
-        layout.addWidget(QLabel("Сигналы журналов, а не число отказов. Совпадение по времени не доказывает причину."))
-        self.events = _table(("Время", "Агент", "Событие", "Количество", "TCP до / после"))
+        self.event_status = _label("", "Muted")
+        layout.addWidget(self.event_status)
+        self.events = _table(("Время", "Агент", "Событие", "Тип", "Количество"))
+        self.events.currentCellChanged.connect(self._show_event_detail)
         layout.addWidget(self.events)
-        tabs.addTab(incidents, "События")
-        self._events = []
+        self.event_detail = _label("Выбери событие, чтобы посмотреть детали.", "Muted")
+        self.event_detail.setWordWrap(True)
+        layout.addWidget(self.event_detail)
+        self.tabs.addTab(incidents, "События")
+        self.tabs.addTab(sources, "Источники")
+
         diagnostics = QWidget()
+        self.diagnostic_page = diagnostics
         layout = QVBoxLayout(diagnostics)
-        self.diag_button = QPushButton("Локальный диагностический снимок")
-        self.diag_button.clicked.connect(self._diagnose)
-        layout.addWidget(self.diag_button)
         self.diag_text = QPlainTextEdit()
         self.diag_text.setReadOnly(True)
-        self.diag_text.setPlaceholderText("По запросу: количество маршрутов, DNS-серверов, признаки прокси и текущие TCP-соединения. Без внешних запросов.")
+        self.diag_text.setPlaceholderText("Запусти диагностику, чтобы посмотреть локальные счетчики, маршруты и соединения.")
         layout.addWidget(self.diag_text)
-        tabs.addTab(diagnostics, "Диагностика")
+        self.tabs.addTab(diagnostics, "Диагностика")
         self.timer = QTimer(self)
         self.timer.setInterval(10000)
         self.timer.timeout.connect(self.refresh)
+
+    def _reflow(self):
+        stacked = self.width() < 850
+        if self._overview_stacked == stacked:
+            return
+        self._overview_stacked = stacked
+        for column in range(2):
+            self.overview_layout.setColumnStretch(column, 0)
+        self.overview_layout.addWidget(self.overview_left, 0, 0)
+        self.overview_layout.addWidget(self.overview_right, int(stacked), int(not stacked))
+        self.overview_layout.setColumnStretch(0, 3)
+        self.overview_layout.setColumnStretch(1, 0 if stacked else 2)
+        columns = 2 if stacked else 4
+        for column in range(4):
+            self.metric_grid.setColumnStretch(column, int(column < columns))
+        for index, card in enumerate(self.metric_cards):
+            self.metric_grid.addWidget(card, index // columns, index % columns)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -229,6 +500,10 @@ class NetworkDialog(QDialog):
     def closeEvent(self, event):
         self.timer.stop()
         super().closeEvent(event)
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
 
     def has_active_workers(self):
         return self._worker is not None or self._diagnostic_worker is not None
@@ -244,12 +519,50 @@ class NetworkDialog(QDialog):
             self.status.setText("Не удалось сохранить настройку.")
         self.refresh()
 
+    def _save_interval(self):
+        interval = self.interval.value()
+        config = read_config(self.folder)
+        if interval == config["interval_seconds"]:
+            return
+        try:
+            write_config(self.folder, config["enabled"], interval_seconds=interval)
+        except (OSError, ValueError):
+            self.interval.setValue(config["interval_seconds"])
+            self.status.setText("Не удалось сохранить интервал.")
+        self.refresh()
+
+    def _change_event_filter(self):
+        self._event_until = None
+        self.refresh()
+
+    def focus_pulse(self, pulse, *, until=None):
+        self._event_until = until
+        with QSignalBlocker(self.agent_filter), QSignalBlocker(self.category_filter), QSignalBlocker(self.event_period):
+            self.agent_filter.setCurrentIndex(max(0, self.agent_filter.findData(pulse.agent or "")))
+            self.category_filter.setCurrentIndex(max(0, self.category_filter.findData(pulse.category or "")))
+            self.event_period.setCurrentIndex(max(0, self.event_period.findData(pulse.minutes)))
+        self.tabs.setCurrentWidget(self.event_page)
+        self.refresh()
+
+    def _query(self):
+        return (self.period.currentData(), self.event_period.currentData(),
+                self.agent_filter.currentData(), self.category_filter.currentData(), self._event_until)
+
+    def _load_history(self, query):
+        overview_minutes, event_minutes, agent, category, until = query
+        overview = self.history_fn(self.folder, hours=overview_minutes // 60)
+        if event_minutes == overview_minutes and not agent and not category and until is None:
+            return query, overview, overview
+        filtered = self.history_fn(self.folder, hours=(event_minutes + 59) // 60,
+                                   minutes=event_minutes, agent=agent, category=category, now=until)
+        return query, overview, filtered
+
     @Slot()
     def refresh(self):
         if self._worker is not None:
             return
-        hours = self.period.currentData()
-        self._worker = _Task(lambda: (hours, self.history_fn(self.folder, hours=hours)))
+        query = self._query()
+        self._worker = _Task(lambda: self._load_history(query))
         self._worker.signals.finished.connect(self._loaded)
         QThreadPool.globalInstance().start(self._worker)
 
@@ -260,22 +573,46 @@ class NetworkDialog(QDialog):
         if not ok:
             self.status.setText("История недоступна: " + value)
             return
-        hours, data = value
-        if hours != self.period.currentData():
+        query, data, filtered = value
+        if query != self._query():
             if self.isVisible():
                 self.refresh()
             return
-        self.render_history(data)
+        self.render_history(data, filtered)
 
-    def render_history(self, data):
+    def render_history(self, data, filtered=None):
+        filtered = data if filtered is None else filtered
+        self._data = {"overview": data, "filtered_events": filtered["incidents"]}
         with QSignalBlocker(self.enabled):
             self.enabled.setChecked(data["enabled"])
         latest = data.get("latest") or {}
-        self.status.setText(
-            f'{STATUS.get(data["status"], data["status"])} | '
-            f'Замеры за период: {data["samples"]} | Последний: {_local_time(latest.get("observed_at"))}. '
-            "Соединение не означает доступность сервиса."
+        status = data["status"]
+        scan = data.get("incident_scan") or {}
+        coverage = scan.get("coverage", [])
+        status_text = STATUS.get(status, status)
+        if status == "collecting":
+            available = sum(c["status"] == "available" for c in coverage)
+            status_text = "Сбор активен"
+            if latest.get("status") != "ok" or not coverage or available < len(coverage):
+                status_text = "Частичное покрытие"
+        self.metrics["state"].setText(status_text)
+        state_color = ("#72cc8c" if status_text == "Сбор активен" else
+                       "#edbf66" if status == "collecting" else "#a8b1c0")
+        self.metrics["state"].setStyleSheet(f"color: {state_color};")
+        self.metrics["sources"].setText(
+            f'{sum(c["status"] == "available" for c in coverage)} из {len(coverage)} доступно'
+            if coverage else "Нет сведений"
         )
+        self.metrics["last"].setText(_local_time(data.get("last_success")))
+        self.metrics["events"].setText(str(data.get("event_count", 0)))
+        self.status.setText({
+            "disabled": "Показана сохраненная история.",
+            "waiting": "История появится после первого замера.",
+            "stale": "Показана история до последнего полученного замера.",
+            "read_error": "Не удалось прочитать локальную базу.",
+            "sample_unavailable": "Последний замер завершился без данных.",
+        }.get(status, ""))
+        self.status.setVisible(bool(self.status.text()))
         rows = []
         for name in AGENTS:
             agent = latest.get("agents", {}).get(name, {})
@@ -283,44 +620,108 @@ class NetworkDialog(QDialog):
             rows.append((AGENT_NAMES[name], agent.get("processes"), _established(v4),
                          _established(v6), v4["remote_scope"]["loopback"] if v4 is not None else None))
         _fill(self.agents, rows)
-        scan = data.get("incident_scan") or {}
         _fill(self.coverage, [
-            (c["source"], STATUS.get(c["status"], c["status"]), _local_time(c.get("last")), c.get("matched"))
-            for c in scan.get("coverage", [])
+            (SOURCE_NAMES.get(c["source"], c["source"]), STATUS.get(c["status"], c["status"]),
+             _local_time(c.get("last")), c.get("matched"))
+            for c in coverage
         ])
+        _fill(self.coverage_summary, [
+            (SOURCE_NAMES.get(c["source"], c["source"]), STATUS.get(c["status"], c["status"])) for c in coverage
+        ] or [("Технические журналы", "Нет замеров")])
+        for index, source in enumerate(coverage):
+            color = {"available": "#72cc8c", "partial": "#edbf66", "unavailable": "#f57980"}
+            self.coverage_summary.item(index, 1).setForeground(QColor(color.get(source["status"], "#a8b1c0")))
+        visible_sources = max(1, len(coverage))
+        self.coverage_summary.setFixedHeight(
+            self.coverage_summary.horizontalHeader().sizeHint().height()
+            + self.coverage_summary.verticalHeader().defaultSectionSize() * visible_sources + 4
+        )
         self.trend.set_rows(data["hourly"])
+        self.history_status.setText(f'Замеров за период: {data["samples"]}')
         _fill(self.hourly, [
-            (_local_time(r["hour"]), AGENT_NAMES.get(r["agent"], r["agent"]), r["family"],
+            (_local_time(r["hour"], "%d.%m %H:%M"), AGENT_NAMES.get(r["agent"], r["agent"]), r["family"],
              r["samples"], r["known"], round(r["established_sum"]/r["known"], 1) if r["known"] else None,
              r["established_min"], r["established_max"])
             for r in reversed(data["hourly"])
         ])
-        self._events = data["incidents"]
-        self._render_incidents()
+        self._overview_rows = data["incidents"][:5]
+        _fill(self.recent, [self._event_row(item) for item in self._overview_rows])
+        self._events = filtered["incidents"]
+        row = self.events.currentRow()
+        selected = self._event_key(self.events.item(row, 0)) if row >= 0 else None
+        with QSignalBlocker(self.events):
+            _fill(self.events, [(*self._event_row(item), item["occurrences"]) for item in self._events])
+            self.events.clearSelection()
+            self.events.setCurrentCell(-1, -1)
+            for index, item in enumerate(self._events):
+                key = (item["observed_at"], item["agent"], item["category"], item.get("source"))
+                self.events.item(index, 0).setData(Qt.ItemDataRole.UserRole, list(key))
+                if key == selected:
+                    self.events.selectRow(index)
+        count = filtered.get("event_count", len(self._events))
+        event_status = (
+            f"Записей в таблице: {len(self._events)} · Событий: {count}" if self._events
+            else "За выбранный период подходящих событий нет."
+        )
+        if self._event_until:
+            event_status += f" · До {self._event_until.astimezone():%d.%m %H:%M}"
+        self.event_status.setText(event_status)
+        self._show_event_detail(self.events.currentRow())
 
-    @Slot()
-    def _render_incidents(self):
-        agent = self.agent_filter.currentData()
-        rows = []
-        for item in self._events:
-            if agent and item["agent"] != agent:
+    @staticmethod
+    def _event_row(item):
+        return (_local_time(item["observed_at"]), AGENT_NAMES.get(item["agent"], item["agent"]),
+                CATEGORIES.get(item["category"], item["category"]), _event_type(item["category"]))
+
+    @staticmethod
+    def _event_key(item):
+        return tuple(item.data(Qt.ItemDataRole.UserRole) or []) if item else None
+
+    def _open_recent(self, row, _column):
+        event = self._overview_rows[row]
+        self.focus_pulse(Pulse("gray", "", agent=event["agent"], category=event["category"],
+                               minutes=self.period.currentData()))
+
+    def _show_event_detail(self, row, *_args):
+        if row < 0 or row >= len(self._events):
+            self.event_detail.setText("Выбери событие, чтобы посмотреть детали.")
+            return
+        item = self._events[row]
+        observations = item.get("network_observations", {})
+        source = item.get("source", "")
+        lines = [f'{SOURCE_NAMES.get(source, source)} · {self._event_row(item)[2]}']
+        for key, label in (("before", "До события"), ("after", "После события")):
+            observed = observations.get(key)
+            if not observed:
+                lines.append(f"{label}: нет соседнего замера")
                 continue
-            obs = item.get("network_observations", {})
-            parts = []
-            for name in ("before", "after"):
-                if name in obs:
-                    parts.append(_value(obs[name]["ipv4_established"]))
-                else:
-                    parts.append("нет данных")
-            rows.append((_local_time(item["observed_at"]), AGENT_NAMES.get(item["agent"], item["agent"]),
-                         CATEGORIES.get(item["category"], item["category"]), item["occurrences"], " / ".join(parts)))
-        _fill(self.events, rows)
+            lines.append(f'{label}: {_local_time(observed.get("observed_at"))}, '
+                         f'IPv4: {_value(observed.get("ipv4_established"))}, '
+                         f'IPv6: {_value(observed.get("ipv6_established"))}')
+        self.event_detail.setText("\n".join(lines))
+
+    def _export(self):
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить обезличенный отчет", "network-report.json", "JSON (*.json)"
+        )
+        if not filename:
+            return
+        try:
+            content = {**self._data, "local_diagnostics": self._diagnostics}
+            Path(filename).write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            self.status.setText("Не удалось сохранить отчет.")
+        else:
+            self.status.setText("Отчет сохранен.")
+        self.status.show()
 
     @Slot()
     def _diagnose(self):
         if self._diagnostic_worker is not None:
             return
         self.diag_button.setEnabled(False)
+        self.tabs.setCurrentWidget(self.diagnostic_page)
+        self.diag_text.setPlainText("Читаю локальные счетчики и конфигурацию Windows...")
         self._diagnostic_worker = _Task(self.diagnostic_fn)
         self._diagnostic_worker.signals.finished.connect(self._diagnosed)
         QThreadPool.globalInstance().start(self._diagnostic_worker)
@@ -330,5 +731,44 @@ class NetworkDialog(QDialog):
         self._diagnostic_worker = None
         self.diag_button.setEnabled(True)
         ok, value = result
-        self.diag_text.setPlainText(json.dumps(value, ensure_ascii=False, indent=2) if ok
+        self._diagnostics = value if ok else None
+        self.diag_text.setPlainText(self._format_diagnostics(value) if ok
                                     else "Диагностика недоступна: " + value)
+
+    @staticmethod
+    def _format_diagnostics(report):
+        config = report.get("configuration", {})
+        tcp = report.get("system_tcp_counters", {})
+        adapters = config.get("adapter_counters") or {}
+        lines = ["Счетчики TCP по системе"]
+        for key, name in (("ipv4", "IPv4"), ("ipv6", "IPv6")):
+            values = tcp.get(key) or {}
+            lines.append(f'{name}: повторные передачи {_value(values.get("retransmitted_segments"))}, '
+                         f'ошибки соединения {_value(values.get("connection_attempt_failures"))}')
+        lines.extend(("", "Сетевые адаптеры"))
+        for key, label in (
+            ("interfaces", "Адаптеров с показаниями"),
+            ("receive_errors", "Ошибки приема"), ("send_errors", "Ошибки отправки"),
+            ("receive_discards", "Отброшено при приеме"), ("send_discards", "Отброшено при отправке"),
+        ):
+            lines.append(f"{label}: {_value(adapters.get(key))}")
+        lines.extend(("", "Локальная конфигурация"))
+        for key, label in (
+            ("connected_interfaces", "Подключенные интерфейсы"),
+            ("ipv4_default_routes", "Маршруты по умолчанию IPv4"),
+            ("ipv6_default_routes", "Маршруты по умолчанию IPv6"),
+            ("ipv4_dns_servers", "Серверы DNS для IPv4"), ("ipv6_dns_servers", "Серверы DNS для IPv6"),
+        ):
+            lines.append(f"{label}: {_value(config.get(key))}")
+        for key, label in (("wininet_proxy_enabled", "Прокси WinINet включен"),
+                           ("pac_value_present", "Сценарий настройки прокси задан")):
+            value = config.get(key)
+            lines.append(f"{label}: {_value({True: 'да', False: 'нет'}.get(value))}")
+        snapshot = report.get("tcp_snapshot", {})
+        if snapshot.get("agents"):
+            lines.extend(("", "Установленные соединения по агентам (IPv4 / IPv6)"))
+            for name, agent in snapshot["agents"].items():
+                counts = [_value(_established(agent.get(family))) for family in ("ipv4", "ipv6")]
+                lines.append(f"{AGENT_NAMES.get(name, name)}: {' / '.join(counts)}")
+        lines.extend(("", report.get("interpretation", "")))
+        return "\n".join(lines)

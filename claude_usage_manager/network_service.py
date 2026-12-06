@@ -17,6 +17,7 @@ import time
 
 from .network_diagnostics import AGENTS, _verify_db, collect
 from .network_incidents import CORRELATION_SECONDS, correlate, incident_report
+from .network_pulse import COOLDOWN_MINUTES, TRANSPORT, WINDOW_MINUTES, Pulse, evaluate, sample_status
 
 CONFIG_NAME = "network-monitor.json"
 DB_NAME = "network-history.sqlite3"
@@ -39,11 +40,15 @@ def read_config(folder: Path) -> dict:
     return {"enabled": value.get("enabled") is True, "interval_seconds": interval}
 
 
-def write_config(folder: Path, enabled: bool) -> None:
+def write_config(folder: Path, enabled: bool, *, interval_seconds: int | None = None) -> None:
     # Only invoked explicitly from the UI. Do not rewrite unrelated settings.
     folder.mkdir(parents=True, exist_ok=True)
     value = read_config(folder)
     value["enabled"] = bool(enabled)
+    if interval_seconds is not None:
+        if type(interval_seconds) is not int or not 15 <= interval_seconds <= 300:
+            raise ValueError("invalid network sampling interval")
+        value["interval_seconds"] = interval_seconds
     import tempfile
     fd, tmp = tempfile.mkstemp(prefix=".network-monitor-", dir=folder)
     try:
@@ -153,15 +158,58 @@ def _writer_lock(folder: Path):
             msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def _read_scan(folder: Path) -> dict | None:
+    try:
+        raw = (folder / "network-incidents-status.json").read_text(encoding="utf-8")
+        value = json.loads(raw)
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def read_pulse(folder: Path, *, now: datetime | None = None) -> Pulse:
+    now = now or datetime.now(timezone.utc)
+    config = read_config(folder)
+    if not config["enabled"]:
+        return Pulse("gray", "disabled")
+    path = folder / DB_NAME
+    if not path.is_file():
+        return Pulse("gray", "waiting")
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            _verify_db(conn, create=False)
+            row = conn.execute("SELECT payload FROM samples ORDER BY id DESC LIMIT 1").fetchone()
+            latest = json.loads(row[0]) if row else None
+            status = sample_status(config, latest, now)
+            if status != "collecting":
+                return Pulse("gray", status)
+            since = _iso(now - timedelta(minutes=WINDOW_MINUTES + COOLDOWN_MINUTES))
+            categories = sorted(TRANSPORT)
+            placeholders = ",".join("?" for _ in categories)
+            conn.row_factory = sqlite3.Row
+            events = [dict(item) for item in conn.execute(
+                f"SELECT observed_at, agent, category FROM network_incidents "
+                f"WHERE observed_at>=? AND category IN ({placeholders}) ORDER BY observed_at",
+                (since, *categories),
+            )]
+        return evaluate({"status": status, "latest": latest, "incidents": events,
+                         "incident_scan": _read_scan(folder)}, now=now)
+    except (OSError, sqlite3.Error, ValueError):
+        return Pulse("gray", "read_error")
+
+
 def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
-            now: datetime | None = None) -> dict:
+            now: datetime | None = None, agent: str = "", category: str = "",
+            minutes: int | None = None) -> dict:
     """Read bounded aggregated history. No scanning source logs and no writes."""
-    if not 1 <= hours <= 168 or not 1 <= incident_limit <= 200:
+    if (not 1 <= hours <= 168 or not 1 <= incident_limit <= 200 or
+            (minutes is not None and not 1 <= minutes <= hours * 60)):
         raise ValueError("invalid network history limits")
     config = read_config(folder)
     path = folder / DB_NAME
     result = {"schema_version": 1, **config, "status": "disabled" if not config["enabled"] else "waiting",
-              "latest": None, "samples": 0, "hourly": [], "incidents": [],
+              "latest": None, "last_success": None, "samples": 0, "hourly": [], "incidents": [],
+              "event_count": 0,
               "incident_scan": None, "interpretation": "TCP observations, not provider availability"}
     if not path.is_file():
         return result
@@ -171,6 +219,10 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
             _verify_db(conn, create=False)
             row = conn.execute("SELECT payload FROM samples ORDER BY id DESC LIMIT 1").fetchone()
             result["latest"] = json.loads(row[0]) if row else None
+            row = conn.execute(
+                "SELECT observed_at FROM samples WHERE status IN ('ok','partial') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            result["last_success"] = row[0] if row else None
             since = _iso(now - timedelta(hours=hours))
             result["samples"] = conn.execute("SELECT count(*) FROM samples WHERE observed_at>=?",
                                              (since,)).fetchone()[0]
@@ -178,9 +230,20 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
             result["hourly"] = [dict(r) for r in conn.execute(
                 "SELECT * FROM network_hourly WHERE hour>=? ORDER BY hour,agent,family",
                 ((now - timedelta(hours=hours)).replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds"),))]
+            event_since = _iso(now - timedelta(minutes=minutes)) if minutes is not None else since
+            conditions = ["observed_at>=?", "observed_at<=?"]
+            values = [event_since, _iso(now)]
+            for field, value in (("agent", agent), ("category", category)):
+                if value:
+                    conditions.append(f"{field}=?")
+                    values.append(value)
+            where = " AND ".join(conditions)
+            result["event_count"] = conn.execute(
+                f"SELECT coalesce(sum(occurrences), 0) FROM network_incidents WHERE {where}", values
+            ).fetchone()[0]
             result["incidents"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM network_incidents WHERE observed_at>=? ORDER BY observed_at DESC LIMIT ?",
-                (since, incident_limit))]
+                f"SELECT * FROM network_incidents WHERE {where} ORDER BY observed_at DESC LIMIT ?",
+                (*values, incident_limit))]
             # Associate only nearby observations, not entire days of snapshots.
             for index, event in enumerate(result["incidents"]):
                 when = datetime.fromisoformat(event["observed_at"])
@@ -195,20 +258,11 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
                     if observation is not None:
                         nearby.append(json.loads(observation[0]))
                 result["incidents"][index] = correlate([event], nearby)[0]
-            # Last scan status is written independently; no raw text/paths.
-            try:
-                raw = (folder / "network-incidents-status.json").read_text(encoding="utf-8")
-                value = json.loads(raw)
-                if isinstance(value, dict):
-                    result["incident_scan"] = value
-            except (OSError, ValueError):
-                pass
+            result["incident_scan"] = _read_scan(folder)
     except (OSError, sqlite3.Error, ValueError):
         result["status"] = "read_error"
         return result
-    if config["enabled"] and result["latest"]:
-        age = (now - datetime.fromisoformat(result["latest"]["observed_at"])).total_seconds()
-        result["status"] = "collecting" if 0 <= age <= max(90, config["interval_seconds"] * 3) else "stale"
+    result["status"] = sample_status(config, result["latest"], now)
     return result
 
 

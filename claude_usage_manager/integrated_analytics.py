@@ -23,6 +23,7 @@ class IntegratedAnalyticsWindow(MainWindow):
             auto_calculate=False,
             enable_tray=False,
         )
+        self.setMinimumWidth(0)
         apply_windows_dark_frame(self)
 
     def _cached_quota(self, provider: str) -> QuotaSnapshot:
@@ -101,5 +102,13 @@ class IntegratedAnalyticsWindow(MainWindow):
     def open_and_refresh(self) -> None:
         """Bring analytics to front and calculate it from the current local data."""
         self.reload_cached_quotas()
-        self.show_window()
+        if self.isWindow():
+            self.show_window()
         self.calculate()
+
+    def _reflow(self, width):
+        super()._reflow(width)
+        # A compact page scrolls vertically when there is no room for all rows.
+        height = 1100 if self._compact_layout else 680
+        if self.minimumHeight() != height:
+            self.setMinimumHeight(height)

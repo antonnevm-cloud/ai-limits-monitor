@@ -1,4 +1,4 @@
-# AI Limits Monitor 3.0.0
+# AI Limits Monitor 3.1.0
 
 ## Назначение
 

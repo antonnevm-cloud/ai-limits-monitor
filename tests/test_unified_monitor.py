@@ -6,9 +6,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 from claude_usage_manager.database import Database
+from claude_usage_manager.network_pulse import Pulse
 import claude_usage_manager.unified_monitor as unified_monitor
 
 
@@ -45,8 +46,9 @@ def test_unified_monitor_reuses_one_analytics_window(tmp_path, monkeypatch):
     db = Database(tmp_path / "ui.sqlite")
     calls = {"created": 0, "opened": 0, "reloaded": 0, "closed": 0}
 
-    class FakeAnalytics:
+    class FakeAnalytics(QWidget):
         def __init__(self, incoming_db):
+            super().__init__()
             assert incoming_db is db
             self.visible = False
             calls["created"] += 1
@@ -108,9 +110,37 @@ def test_tray_has_separate_limits_and_usage_actions(tmp_path):
     assert "Подробно по лимитам" in texts
     assert "Детальная аналитика" in texts
     assert texts.index("Подробно по лимитам") < texts.index("Детальная аналитика")
+    if os.name == "nt":
+        assert texts.index("Детальная аналитика") < texts.index("Сеть") < texts.index("Выход")
     stop_window(window)
     app.processEvents()
     db.close()
+
+
+def test_network_notification_is_debounced_and_opens_relevant_period(tmp_path, monkeypatch):
+    app = qapp()
+    db = Database(tmp_path / "ui.sqlite")
+    window = unified_monitor.UnifiedMonitorWindow(db, auto_refresh=False)
+    alerts = []
+    opened = []
+    monkeypatch.setattr(unified_monitor.QSystemTrayIcon, "supportsMessages", lambda: True)
+    monkeypatch.setattr(window.tray, "isVisible", lambda: True)
+    monkeypatch.setattr(window.tray, "showMessage", lambda *args: alerts.append(args))
+    monkeypatch.setattr(window, "open_network", lambda **kwargs: opened.append(kwargs))
+    warning = Pulse("red", "concentration", 6, "codex", "timeout")
+    try:
+        window._notify_pulse(warning)
+        window._notify_pulse(warning)
+        assert len(alerts) == 1 and not opened
+        window._open_notice()
+        assert opened[0]["pulse"] == warning and opened[0]["until"] is not None
+        window.set_network_notifications(False)
+        db.set_setting(unified_monitor.PULSE_LAST_NOTICE_SETTING, "")
+        window._notify_pulse(warning)
+        assert len(alerts) == 1
+    finally:
+        stop_window(window)
+        db.close()
 
 
 def test_help_from_shared_menu_and_keyboard_reuses_one_window(tmp_path):
@@ -167,14 +197,15 @@ def test_widget_shows_author_and_opens_github_only_on_activation(tmp_path, monke
 def test_unified_monitor_reuses_one_limits_window(tmp_path, monkeypatch):
     app = qapp()
     db = Database(tmp_path / "ui.sqlite")
-    calls = {"created": 0, "stopped": 0, "rendered": 0, "shown": 0, "closed": 0}
+    calls = {"created": 0, "stopped": 0, "rendered": 0, "closed": 0}
 
     class FakeTimer:
         def stop(self):
             calls["stopped"] += 1
 
-    class FakeLimits:
+    class FakeLimits(QWidget):
         def __init__(self, incoming_db, *, auto_refresh=True, refresh_handler=None):
+            super().__init__()
             assert incoming_db is db
             assert auto_refresh is False
             assert refresh_handler is not None
@@ -182,6 +213,8 @@ def test_unified_monitor_reuses_one_limits_window(tmp_path, monkeypatch):
             self.timer = FakeTimer()
             self.states = {}
             self.rows = {}
+            self.topmost = False
+            self.scroll = None
 
         def setStyleSheet(self, _style):
             pass
@@ -189,16 +222,8 @@ def test_unified_monitor_reuses_one_limits_window(tmp_path, monkeypatch):
         def _render(self):
             calls["rendered"] += 1
 
-        def showNormal(self):
-            calls["shown"] += 1
-
-        def raise_(self):
-            pass
-
-        def activateWindow(self):
-            pass
-
         def close(self):
+            super().close()
             calls["closed"] += 1
 
     monkeypatch.setattr(unified_monitor, "DetailedLimitsWindow", FakeLimits)
@@ -213,7 +238,7 @@ def test_unified_monitor_reuses_one_limits_window(tmp_path, monkeypatch):
     assert window._limits_window is first
     assert calls["created"] == 1
     assert calls["stopped"] == 1
-    assert calls["shown"] == 2
+    assert window._dashboard.stack.currentWidget() is first
     assert calls["rendered"] >= 2
 
     window.quit_monitor()

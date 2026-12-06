@@ -249,16 +249,20 @@ class MonitorWindow(QMainWindow):
             self.seconds=seconds;self.db.set_setting(REFRESH_SETTING,str(seconds));self.timer.setInterval(seconds*1000)
         self.db.set_setting(TOPMOST_SETTING,"1" if self.topmost else "0");self.db.set_setting("monitor_visibility",json.dumps(self.visibility,ensure_ascii=False,sort_keys=True));self._apply_topmost();self._render()
     def _apply_topmost(self):
-        flags=self.windowFlags();desired=flags|Qt.WindowType.WindowStaysOnTopHint if self.topmost else flags&~Qt.WindowType.WindowStaysOnTopHint
+        window = self.window()
+        flags=window.windowFlags();desired=flags|Qt.WindowType.WindowStaysOnTopHint if self.topmost else flags&~Qt.WindowType.WindowStaysOnTopHint
         if desired!=flags:
-            visible=self.isVisible();self.setWindowFlags(desired)
-            if visible:self.show();apply_windows_dark_frame(self)
+            visible=window.isVisible();window.setWindowFlags(desired)
+            if visible:window.show();apply_windows_dark_frame(window)
     def _restore_geometry(self):
         raw=self.db.get_state("monitor_geometry","") or ""
         if raw:
             try:self.restoreGeometry(QByteArray.fromHex(raw.encode("ascii")))
             except Exception:pass
-    def closeEvent(self,event:QCloseEvent):self.db.set_state("monitor_geometry",bytes(self.saveGeometry().toHex()).decode("ascii"));super().closeEvent(event)
+    def closeEvent(self, event: QCloseEvent):
+        if self.isWindow():
+            self.db.set_state("monitor_geometry", bytes(self.saveGeometry().toHex()).decode("ascii"))
+        super().closeEvent(event)
 
 
 STYLE=f'''

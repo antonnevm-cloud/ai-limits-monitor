@@ -182,9 +182,8 @@ class MetricCard(QFrame):
     def __init__(self, label: str, note: str = "", parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("MetricCard")
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setMinimumHeight(92)
-        self.setMaximumHeight(104)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 11, 14, 10)
         layout.setSpacing(2)
@@ -194,6 +193,7 @@ class MetricCard(QFrame):
         self.label.setWordWrap(True)
         self.value = QLabel("—")
         self.value.setObjectName("MetricValue")
+        self.value.setWordWrap(True)
         self.note = QLabel(note)
         self.note.setObjectName("MetricNote")
         self.note.setWordWrap(True)
@@ -344,7 +344,7 @@ class MainWindow(QMainWindow):
 
         outer.addLayout(self._build_header())
         outer.addWidget(self._build_controls())
-        outer.addLayout(self._build_metrics())
+        outer.addWidget(self._build_metrics())
         outer.addLayout(self._build_body(), 1)
 
         self.progress = QProgressBar()
@@ -354,8 +354,50 @@ class MainWindow(QMainWindow):
 
         self.status = QLabel("Готово")
         self.status.setObjectName("StatusText")
+        self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         outer.addWidget(self.status)
+        self._compact_layout = None
+        self._reflow(self.width())
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "_compact_layout"):
+            self._reflow(event.size().width())
+
+    def _reflow(self, width):
+        compact = width < 1040
+        if self._compact_layout == compact:
+            return
+        self._compact_layout = compact
+        grid = self._filter_grid
+        for column in range(6):
+            grid.setColumnStretch(column, int(column < 2) if compact else int(column == 3))
+        for row, height in enumerate((72, 72, 48, 48) if compact else (64, 42, 0, 0)):
+            grid.setRowMinimumHeight(row, height)
+        for column, field in enumerate(self._filter_fields):
+            grid.removeItem(field)
+            row, slot = divmod(column, 2) if compact else (0, column)
+            grid.addLayout(field, row, slot)
+        for widget in (self.calculate_button, self.export_button, self.search_edit, self.hidden_button):
+            grid.removeWidget(widget)
+        if compact:
+            grid.addWidget(self.calculate_button, 2, 0)
+            grid.addWidget(self.export_button, 2, 1)
+            grid.addWidget(self.search_edit, 3, 0)
+            grid.addWidget(self.hidden_button, 3, 1)
+        else:
+            grid.addWidget(self.calculate_button, 0, 4, Qt.AlignmentFlag.AlignBottom)
+            grid.addWidget(self.export_button, 0, 5, Qt.AlignmentFlag.AlignBottom)
+            grid.addWidget(self.search_edit, 1, 0, 1, 4)
+            grid.addWidget(self.hidden_button, 1, 4, 1, 2)
+        columns = 3 if compact else 6
+        self._metrics_box.setMinimumHeight(350 if compact else 125)
+        for column in range(6):
+            self._metrics_grid.setColumnStretch(column, int(column < columns))
+        for index, card in enumerate(self.cards.values()):
+            card.setMinimumHeight(170 if compact else 100)
+            self._metrics_grid.addWidget(card, index // columns, index % columns)
 
     def _build_header(self) -> QHBoxLayout:
         layout = QHBoxLayout()
@@ -378,6 +420,7 @@ class MainWindow(QMainWindow):
         panel = QFrame()
         panel.setObjectName("ControlPanel")
         grid = QGridLayout(panel)
+        self._filter_grid = grid
         grid.setContentsMargins(14, 12, 14, 12)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(9)
@@ -412,27 +455,21 @@ class MainWindow(QMainWindow):
             ("Начало", self.start_edit),
             ("Конец", self.end_edit),
         ]
-        for column, (name, widget) in enumerate(controls):
+        self._filter_fields = []
+        for name, widget in controls:
             field = QVBoxLayout()
             field.setSpacing(4)
             label = QLabel(name)
             label.setObjectName("FieldLabel")
             field.addWidget(label)
             field.addWidget(widget)
-            grid.addLayout(field, 0, column)
-
-        grid.addWidget(self.calculate_button, 0, 4, Qt.AlignmentFlag.AlignBottom)
-        grid.addWidget(self.export_button, 0, 5, Qt.AlignmentFlag.AlignBottom)
+            self._filter_fields.append(field)
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Поиск по тредам и проектам")
         self.hidden_button = QPushButton("Показывать скрытые")
         self.hidden_button.setObjectName("ToggleButton")
         self.hidden_button.setCheckable(True)
-        grid.addWidget(self.search_edit, 1, 0, 1, 4)
-        grid.addWidget(self.hidden_button, 1, 4, 1, 2)
-        grid.setColumnStretch(3, 1)
-
         self.agent_combo.currentIndexChanged.connect(
             lambda _index: self._agent_changed()
         )
@@ -447,8 +484,11 @@ class MainWindow(QMainWindow):
         )
         return panel
 
-    def _build_metrics(self) -> QHBoxLayout:
-        layout = QHBoxLayout()
+    def _build_metrics(self) -> QWidget:
+        self._metrics_box = QWidget()
+        layout = QGridLayout(self._metrics_box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._metrics_grid = layout
         layout.setSpacing(9)
         specs = [
             ("tokens", "Токены", "за выбранный период"),
@@ -462,8 +502,7 @@ class MainWindow(QMainWindow):
         for key, label, note in specs:
             card = MetricCard(label, note)
             self.cards[key] = card
-            layout.addWidget(card, 1)
-        return layout
+        return self._metrics_box
 
     def _build_body(self) -> QHBoxLayout:
         layout = QHBoxLayout()
@@ -537,12 +576,12 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         self.overview_tree.setColumnWidth(1, 190)
         for column, width in (
-            (2, 74),
+            (2, 88),
             (3, 105),
-            (4, 96),
+            (4, 115),
             (5, 74),
-            (6, 92),
-            (7, 168),
+            (6, 112),
+            (7, 210),
         ):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             self.overview_tree.setColumnWidth(column, width)
