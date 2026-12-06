@@ -147,6 +147,26 @@ def check(package: Path, stage: Path) -> None:
             raise ValueError(f'{option}: отсутствует ожидаемый ответ {expected!r}')
         print(option, result.stdout.strip())
     if sys.platform == 'win32':
+        # Read-only network commands must also work inside the packaged executable.
+        network_db = stage / 'network-check.sqlite3'
+        for options, expected_key in (
+            (['--network-snapshot', '--samples', '1', '--db', str(network_db)], 'samples'),
+            (['--network-incidents', '--hours', '1', '--db', str(network_db)], 'incidents'),
+        ):
+            result = subprocess.run([str(executable), *options], stdout=subprocess.PIPE,
+                                    text=True, encoding='utf-8', errors='replace',
+                                    cwd=stage, env=env, timeout=40, check=False)
+            # A transient Windows table read can be partial; the executable must still return valid data.
+            if result.returncode not in ((0, 2) if expected_key == 'samples' else (0,)):
+                raise ValueError(f'{options[0]}: exit {result.returncode}')
+            payload = json.loads(result.stdout)
+            if expected_key not in payload:
+                raise ValueError(f'{options[0]}: missing result')
+            if expected_key == 'samples' and len(payload['samples']) != 1:
+                raise ValueError('Unexpected sample count')
+            if expected_key == 'incidents' and payload.get('network_samples') != 1:
+                raise ValueError('Network history sample missing')
+            print(options[0], 'OK')
         # Переносимая копия без AI_LIMITS_DATA_DIR хранит данные в папке data рядом с программой, а не в профиле.
         if not (target / 'portable.txt').is_file():
             raise FileNotFoundError('Переносимая установка без признака portable.txt')

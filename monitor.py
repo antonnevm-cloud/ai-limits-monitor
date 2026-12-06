@@ -38,7 +38,7 @@ def _run(args):
     elif args[:1] == ["--antigravity-statusline"]:
         from claude_usage_manager.antigravity_quota import antigravity_statusline_main
         return antigravity_statusline_main(args[1:])
-    elif args[:1] == ["--network-pilot"]:
+    elif args and args[0] in ("--network-snapshot", "--network-pilot"):
         _use_parent_console()
         from claude_usage_manager.network_diagnostics import main as network_main
         return network_main(args[1:])
