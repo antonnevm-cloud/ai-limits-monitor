@@ -157,7 +157,7 @@ def _threshold(count, ratio, *, warn_count, red_count) -> int:
     return 0
 
 
-def _signals(sources: dict) -> tuple[dict, set]:
+def _signals(sources: dict, references=None) -> tuple[dict, set]:
     result = {}
     enough = set()
     for key, source in sources.items():
@@ -179,6 +179,11 @@ def _signals(sources: dict) -> tuple[dict, set]:
                     m["rx_error"] + m["rx_drop"], (m["rx_error"] + m["rx_drop"]) / m["rx_total"],
                     warn_count=10, red_count=50,
                 )
+                profile = counter_profile((references or {}).get((key, "rx"), []),
+                                          m["rx_total"], "problems")
+                intensity = RATE_SCALE * (m["rx_error"] + m["rx_drop"]) / m["rx_total"]
+                if result[key, "interface_rx"] == 1 and profile["ready"] and intensity <= profile["upper"]:
+                    result[key, "interface_rx"] = 0
             if m["tx_packets"] >= MIN_PACKETS:
                 enough.add(key)
                 # Drivers do not consistently expose the same denominator for outbound loss.
@@ -187,28 +192,43 @@ def _signals(sources: dict) -> tuple[dict, set]:
                 result[key, "interface_tx"] = 2 if problems >= 100 and rate >= 20 else (
                     1 if problems >= 25 and rate >= 5 else 0
                 )
+                profile = counter_profile((references or {}).get((key, "tx"), []),
+                                          m["tx_packets"], "problems")
+                if (result[key, "interface_tx"] == 1 and profile["ready"]
+                        and RATE_SCALE * problems / m["tx_packets"] <= profile["upper"]):
+                    result[key, "interface_tx"] = 0
     return result, enough
 
 
-def system_health(rows, latest, previous_health=None, references=None):
+def system_health(rows, latest, previous_health=None, references=None, link_references=None):
     now = datetime.fromisoformat(latest["observed_at"])
     recent = window(rows, now, 5)
     earlier = window(rows, now - timedelta(minutes=5), 5)
     fresh_sources = rows[-1]["sources"] if rows else {}
     recent = {key: data for key, data in recent.items() if key in fresh_sources}
-    a, adequate_a = _signals(recent)
-    b, adequate_b = _signals(earlier)
+    scope = latest.get("scope")
+    if scope is not None:
+        included = {item["id"] for item in scope["interfaces"] if item["included"]}
+        recent = {key: data for key, data in recent.items() if key in included and data["kind"] != "tcp"}
+        earlier = {key: data for key, data in earlier.items() if key in recent}
+    a, adequate_a = _signals(recent, link_references)
+    b, adequate_b = _signals(earlier, link_references)
     sustained = sorted((min(level, b.get(key, 0)), key) for key, level in a.items() if level)
     findings = []
     for level, (key, reason) in reversed(sustained):
         if not level:
             continue
         warn, red = SYSTEM_THRESHOLDS[reason]
+        evidence = measurements(recent[key])
+        direction = "rx" if reason == "interface_rx" else "tx"
+        traffic = evidence.get("rx_total" if direction == "rx" else "tx_packets", 0)
+        profile = counter_profile((link_references or {}).get((key, direction), []), traffic, "problems")
         findings.append({
             "level": "red" if level == 2 else "yellow", "reason": reason,
             "source": key, "kind": recent[key]["kind"], "confirmed_at": latest["observed_at"],
-            "evidence": measurements(recent[key]), "seconds": recent[key]["seconds"],
+            "evidence": evidence, "seconds": recent[key]["seconds"],
             "threshold": red if level == 2 else warn, "confidence": "confirmed_metric",
+            "scope_mode": scope["mode"] if scope else "legacy", "link_profile": profile,
         })
     for key in ("ipv4", "ipv6"):
         if key not in recent:
@@ -230,8 +250,12 @@ def system_health(rows, latest, previous_health=None, references=None):
     interfaces = latest["interfaces"]
     available = (interfaces is not None and any(source["kind"] == "tcp" for source in fresh_sources.values())
                  and any(source["kind"] in {"physical", "virtual", "tunnel"} for source in fresh_sources.values()))
+    if scope is not None:
+        available = scope["status"] == "known" and bool(recent)
     base = {"observed_at": latest["observed_at"], "level": "gray", "reason": "system_coverage",
             "method": METHOD_VERSION, "findings": findings}
+    if scope is not None:
+        base.update(scope_mode=scope["mode"], scope=scope)
     if not rows or rows[-1]["seconds"] is None:
         return base
     if findings and findings[0]["level"] != "gray":
@@ -242,18 +266,20 @@ def system_health(rows, latest, previous_health=None, references=None):
         if (previous_level == "red" and head["level"] == "yellow" and previous_health.get("source") == source
                 and previous_health.get("reason") == reason and previous_stamp
                 and (now - datetime.fromisoformat(previous_stamp)).total_seconds() < ALERT_GRACE_SECONDS):
-            return dict(previous_health, observed_at=latest["observed_at"], recovering=True, findings=findings)
+            return dict(previous_health, **{**base, "level": "red",
+                                           "reason": previous_health["reason"], "recovering": True})
         if previous_health and previous_health.get("source") == source and previous_health.get("reason") == reason:
             head["detected_at"] = previous_health.get("detected_at", head["confirmed_at"])
         else:
             head["detected_at"] = head["confirmed_at"]
         return {**base, **head}
-    if available and adequate_a.intersection(adequate_b):
+    if (available or scope and recent) and adequate_a.intersection(adequate_b):
         previous_stamp = (previous_health or {}).get("confirmed_at")
         if previous_stamp and previous_health.get("level") in {"yellow", "red"} and previous_health.get("source") in recent and (
             0 <= (now - datetime.fromisoformat(previous_stamp)).total_seconds() < ALERT_GRACE_SECONDS
         ):
-            return dict(previous_health, observed_at=latest["observed_at"], recovering=True, findings=findings)
+            return dict(previous_health, **{**base, "level": previous_health["level"],
+                                           "reason": previous_health["reason"], "recovering": True})
         if any(a.values()):
             return {**base, "reason": "system_pending"}
         if (previous_health and previous_health.get("level") in {"yellow", "red"}
@@ -261,7 +287,7 @@ def system_health(rows, latest, previous_health=None, references=None):
             base["cleared"] = previous_health["reason"]
         if any(not finding["profile"]["ready"] or finding["elevated"] for finding in findings):
             return {**base, **findings[0]}
-        return {**base, "level": "green", "reason": "clear"}
+        return {**base, "level": "green", "reason": "clear"} if available else base
     if findings:
         return {**base, **findings[0]}
     return base

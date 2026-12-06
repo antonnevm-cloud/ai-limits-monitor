@@ -30,6 +30,7 @@ class Pulse:
     collector_status: str = "waiting"
     coverage: tuple = ()
     findings: tuple = ()
+    internet_scope: dict | None = None
 
 
 def timestamp(value: str | None) -> datetime | None:
@@ -167,6 +168,9 @@ def evaluate(snapshot: dict, *, now: datetime | None = None) -> Pulse:
     if "system" not in snapshot:
         return replace(agent, origin="sources") if agent.level == "gray" and not agent.events else agent
     system = snapshot["system"]
+    if snapshot.get("internet_only") and system.get("scope_mode") != "internet":
+        system = {}
+    meta["internet_scope"] = system.get("scope")
     observed = timestamp(system.get("observed_at"))
     fresh = observed is not None and 0 <= (now - observed).total_seconds() <= max(
         90, snapshot.get("interval_seconds", 30) * 3
@@ -176,7 +180,7 @@ def evaluate(snapshot: dict, *, now: datetime | None = None) -> Pulse:
         findings.extend({**item, "origin": "system", "minutes": 5} for item in system.get("findings", ()))
     findings.sort(key=lambda item: (-SEVERITY.get(item.get("level"), 0), -item.get("events", 0), item.get("reason", "")))
     meta["findings"] = tuple(findings)
-    agent = replace(agent, findings=meta["findings"])
+    agent = replace(agent, findings=meta["findings"], internet_scope=meta["internet_scope"])
     systemic = fresh and SEVERITY.get(system.get("level"), 0) >= 2
     activity = fresh and system.get("confidence") == "counter_only" and agent.level not in {"red", "yellow"}
     if (systemic and SEVERITY[system["level"]] > SEVERITY[agent.level]) or activity:

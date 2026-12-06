@@ -50,7 +50,8 @@ class PulseButton(QPushButton):
         self._short_caption = ""
 
     def set_pulse(self, pulse):
-        self._caption = f"Сеть · {pulse_caption(pulse)}"
+        prefix = "Сеть" if pulse.agent or pulse.origin == "agents" and pulse.events else "Интернет"
+        self._caption = f"{prefix} · {pulse_caption(pulse)}"
         self._short_caption = self._caption
         if pulse.events:
             agent = AGENT_NAMES.get(pulse.agent, pulse.agent)
@@ -60,9 +61,11 @@ class PulseButton(QPushButton):
             short = {"retransmissions": "Рост повторов TCP", "interface_rx": "Ошибки интерфейса",
                      "interface_tx": "Ошибки интерфейса", "connection_resets": "Повышены сбросы",
                      "connection_failures": "Ошибки соединения"}
-            self._short_caption = "Сеть · " + short.get(pulse.reason, "Проблема соединений")
+            self._short_caption = "Интернет · " + short.get(pulse.reason, "Ухудшение соединения")
         elif pulse.level == "green":
-            self._short_caption = "Сеть · Норма"
+            self._short_caption = "Интернет · Без проблем"
+        elif pulse.level == "gray" and prefix == "Интернет":
+            self._short_caption = "Интернет · Мало данных"
         detail = pulse_tooltip(pulse)
         self.setToolTip(detail)
         self.setAccessibleName(detail.split("\n", 1)[0])

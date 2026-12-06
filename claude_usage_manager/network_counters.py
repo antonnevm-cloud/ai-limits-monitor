@@ -110,7 +110,7 @@ def _interface_record(row, key):
     }
 
 
-def interface_counters(key: bytes, *, platform=None, helper=None) -> dict | None:
+def interface_snapshot(key: bytes, *, platform=None, helper=None) -> dict | None:
     platform = sys.platform if platform is None else platform
     if platform != "win32":
         return None
@@ -125,10 +125,23 @@ def interface_counters(key: bytes, *, platform=None, helper=None) -> dict | None
         address = ct.addressof(table.contents) + InterfaceTable.Table.offset
         rows = (InterfaceRow * count).from_address(address)
         # Filter modules mirror other interfaces and are not independent links.
-        return dict(_interface_record(row, key) for row in rows
-                    if not row.InterfaceAndOperStatusFlags & 2)
+        result = {}
+        for row in rows:
+            if row.InterfaceAndOperStatusFlags & 2:
+                continue
+            opaque, data = _interface_record(row, key)
+            alias = bytes(row.Alias).decode("utf-16-le", errors="replace").partition("\0")[0]
+            result[row.InterfaceLuid] = (opaque, data, alias)
+        return result
     finally:
         helper.FreeMibTable(table)
+
+
+def interface_counters(key: bytes, *, platform=None, helper=None) -> dict | None:
+    rows = interface_snapshot(key, platform=platform, helper=helper)
+    if rows is None:
+        return None
+    return {opaque: data for opaque, data, _ in rows.values()}
 
 
 def system_sample(key: bytes) -> dict:

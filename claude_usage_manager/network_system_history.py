@@ -10,7 +10,8 @@ import sqlite3
 import zlib
 
 from .network_diagnostics import _verify_db
-from .network_system import METHOD_VERSION, WINDOWS, add_counts, continuous, interval_deltas, system_health, window
+from .network_system import (METHOD_VERSION, WINDOWS, add_counts, continuous, interval_deltas,
+                             measurements, system_health, window)
 
 
 def _stamp(value: datetime) -> str:
@@ -56,6 +57,13 @@ def _initialize(conn):
         segments INTEGER NOT NULL, established_resets INTEGER NOT NULL,
         connection_attempt_failures INTEGER NOT NULL, eligible INTEGER NOT NULL,
         PRIMARY KEY(bucket,family))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS internet_hourly (
+        hour TEXT PRIMARY KEY, payload BLOB NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS internet_reference (
+        scope TEXT NOT NULL, interface TEXT NOT NULL, bucket TEXT NOT NULL, seconds REAL NOT NULL,
+        rx_packets INTEGER NOT NULL, rx_problems INTEGER NOT NULL, tx_packets INTEGER NOT NULL,
+        tx_problems INTEGER NOT NULL, eligible INTEGER NOT NULL, PRIMARY KEY(scope,interface,bucket))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS internet_reference_time ON internet_reference(bucket)")
 
 
 def _references(conn, end):
@@ -91,6 +99,42 @@ def _remember_window(conn, observed, delta, state):
     ])
 
 
+def _link_references(conn, scope, end):
+    signature = scope.get("signature")
+    if not signature:
+        return {}
+    rows = conn.execute("""SELECT interface,bucket,seconds,rx_packets,rx_problems,tx_packets,tx_problems
+        FROM internet_reference WHERE scope=? AND bucket>=? AND bucket<? AND eligible=1
+        AND seconds BETWEEN 240 AND 360 ORDER BY bucket""",
+                        (signature, _stamp(end - timedelta(days=7)), _stamp(end - timedelta(minutes=30))))
+    result = {}
+    for key, bucket, seconds, rx, rx_problems, tx, tx_problems in rows:
+        for direction, volume, problems in (("rx", rx, rx_problems), ("tx", tx, tx_problems)):
+            if volume >= 1000:
+                result.setdefault((key, direction), []).append(
+                    {"bucket": bucket, "seconds": seconds, "segments": volume, "problems": problems}
+                )
+    return result
+
+
+def _remember_link_window(conn, scope, observed, delta, state):
+    if not delta["seconds"] or not scope.get("signature"):
+        return
+    bucket = _stamp(observed.replace(minute=observed.minute // 5 * 5, second=0, microsecond=0))
+    eligible = int(state["level"] not in {"yellow", "red"} and state["reason"] != "system_pending")
+    values = []
+    for key, item in delta["sources"].items():
+        metrics = measurements(item)
+        values.append((scope["signature"], key, bucket, delta["seconds"], metrics["rx_total"],
+                       metrics["rx_drop"] + metrics["rx_error"], metrics["tx_packets"],
+                       metrics["tx_drop"] + metrics["tx_error"], eligible))
+    conn.executemany("""INSERT INTO internet_reference VALUES (?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(scope,interface,bucket) DO UPDATE SET seconds=seconds+excluded.seconds,
+        rx_packets=rx_packets+excluded.rx_packets, rx_problems=rx_problems+excluded.rx_problems,
+        tx_packets=tx_packets+excluded.tx_packets, tx_problems=tx_problems+excluded.tx_problems,
+        eligible=min(eligible,excluded.eligible)""", values)
+
+
 def _recent(conn, epoch, observed, observed_at):
     return [_unpack(item[0]) for item in conn.execute(
         """SELECT delta FROM system_samples WHERE epoch=? AND observed_at>? AND observed_at<=?
@@ -124,8 +168,14 @@ def identity_key(path: Path) -> bytes:
 
 def save(conn, current, *, interval, now, raw_days, hourly_days):
     """Runs inside the caller's transaction for the matching agent observation."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='system_reference'").fetchone() is None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='internet_reference'").fetchone() is None:
         _initialize(conn)
+    scope = current.get("scope")
+    if scope is not None:
+        included = {item["id"] for item in scope["interfaces"] if item["included"]}
+        current = {**current, "tcp": {}, "interfaces": {
+            key: row for key, row in (current.get("interfaces") or {}).items() if key in included
+        }}
     observed = datetime.fromisoformat(current["observed_at"])
     row = conn.execute("SELECT epoch,payload,health FROM system_baseline WHERE id=1").fetchone()
     epoch, previous, prior_health = (row[0], _unpack(row[1]), _current_health(conn, row)) if row else (0, {}, None)
@@ -133,6 +183,11 @@ def save(conn, current, *, interval, now, raw_days, hourly_days):
             and previous.get("uptime_ms") == current["uptime_ms"]):
         return
     seconds = continuous(previous, current, interval) if previous else None
+    previous_scope = previous.get("scope")
+    previous_path = previous_scope and (previous_scope["mode"], previous_scope["signature"])
+    current_path = scope and (scope["mode"], scope["signature"])
+    if previous_path != current_path:
+        seconds = None
     delta = interval_deltas(previous, current, seconds)
     if seconds is None:
         epoch += 1
@@ -141,24 +196,36 @@ def save(conn, current, *, interval, now, raw_days, hourly_days):
     else:
         rows = _recent(conn, epoch, observed, current["observed_at"])
         rows.append(delta)
-        state = system_health(rows, current, prior_health, _references(conn, observed))
+        state = system_health(rows, current, prior_health,
+                              _references(conn, observed) if scope is None else None,
+                              _link_references(conn, scope, observed) if scope is not None else None)
     conn.execute("INSERT INTO system_samples(observed_at,epoch,delta) VALUES (?,?,?)",
                  (current["observed_at"], epoch, _pack(delta)))
     conn.execute("INSERT OR REPLACE INTO system_baseline VALUES (1,?,?,?)",
                  (epoch, _pack(current), json.dumps(state)))
-    _remember_window(conn, observed, delta, state)
+    if scope is None:
+        _remember_window(conn, observed, delta, state)
+    else:
+        _remember_link_window(conn, scope, observed, delta, state)
     conn.executemany("INSERT OR REPLACE INTO system_changes VALUES (?,?,?)", (
         (current["observed_at"], event["interface"], _pack(event)) for event in delta["changes"]
     ))
 
     if delta["sources"]:
         hour = _stamp(observed.replace(minute=0, second=0, microsecond=0))
-        existing = conn.execute("SELECT payload FROM system_hourly WHERE hour=?", (hour,)).fetchone()
+        table = "internet_hourly" if scope is not None else "system_hourly"
+        existing = conn.execute(f"SELECT payload FROM {table} WHERE hour=?", (hour,)).fetchone()
         counts = _unpack(existing[0]) if existing else {}
         add_counts(counts, delta["sources"], seconds)
-        conn.execute("INSERT OR REPLACE INTO system_hourly VALUES (?,?)", (hour, _pack(counts)))
+        conn.execute(f"INSERT OR REPLACE INTO {table} VALUES (?,?)", (hour, _pack(counts)))
 
-    last_alert = conn.execute("SELECT level,reason,source FROM system_alerts ORDER BY id DESC LIMIT 1").fetchone()
+    last_alert = conn.execute(
+        "SELECT level,reason,source,payload FROM system_alerts ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if last_alert:
+        alert_scope = _unpack(last_alert[3]).get("scope")
+        alert_path = alert_scope and (alert_scope["mode"], alert_scope["signature"])
+        last_alert = last_alert[:3] if alert_path == current_path == previous_path else None
     signature = tuple(state.get(k) for k in ("level", "reason", "source"))
     if state["level"] not in {"yellow", "red"} and last_alert and last_alert[0] in {"yellow", "red"} and (
         state["level"] == "green" or state.get("cleared") == last_alert[1]
@@ -175,7 +242,9 @@ def save(conn, current, *, interval, now, raw_days, hourly_days):
     conn.execute("DELETE FROM system_alerts WHERE observed_at < ?", (raw_cutoff,))
     conn.execute("DELETE FROM system_changes WHERE observed_at < ?", (raw_cutoff,))
     conn.execute("DELETE FROM system_hourly WHERE hour < ?", (_stamp(now - timedelta(days=hourly_days)),))
+    conn.execute("DELETE FROM internet_hourly WHERE hour < ?", (_stamp(now - timedelta(days=hourly_days)),))
     conn.execute("DELETE FROM system_reference WHERE bucket < ?", (_stamp(now - timedelta(days=7)),))
+    conn.execute("DELETE FROM internet_reference WHERE bucket < ?", (_stamp(now - timedelta(days=7)),))
 
 
 def read_health(conn) -> dict:
@@ -186,7 +255,7 @@ def read_health(conn) -> dict:
     return {}
 
 
-def report(conn, *, now, hours):
+def report(conn, *, now, hours, archived=False):
     result = {"observed_at": None, "interfaces": [], "windows": {}, "series": [],
               "changes": [], "alerts": [], "health": {}}
     if not _exists(conn):
@@ -195,7 +264,8 @@ def report(conn, *, now, hours):
     if row is None:
         return result
     epoch, sample, status = row[0], _unpack(row[1]), _current_health(conn, row)
-    result.update(observed_at=sample["observed_at"], health=status, interfaces=[
+    scope = sample.get("scope")
+    result.update(observed_at=sample["observed_at"], health=status, scope=scope, interfaces=[
         {"id": key, "kind": item["kind"], "status": item["status"]}
         for key, item in (sample["interfaces"] or {}).items()
     ])
@@ -214,7 +284,8 @@ def report(conn, *, now, hours):
         """SELECT observed_at,payload FROM system_changes WHERE observed_at>=? AND observed_at<=?
            ORDER BY observed_at DESC LIMIT 50""", (since, _stamp(now)),
     )]
-    rows = conn.execute("SELECT hour,payload FROM system_hourly WHERE hour>=? AND hour<=? ORDER BY hour",
+    table = "internet_hourly" if scope is not None else "system_hourly"
+    rows = conn.execute(f"SELECT hour,payload FROM {table} WHERE hour>=? AND hour<=? ORDER BY hour",
                         (since, _stamp(now)))
     if hours <= 24 * 30:
         result["series"] = [{"observed_at": r[0], "sources": _unpack(r[1])} for r in rows]
@@ -234,6 +305,12 @@ def report(conn, *, now, hours):
             for d in deltas if datetime.fromisoformat(d["observed_at"]) > now - timedelta(hours=1)
         ]
         result["series_hours"] = 0
+    if archived and scope is not None:
+        # Bound the optional old-area export to a week of hour buckets.
+        cutoff = _stamp(now - timedelta(days=7))
+        result["previous_area"] = [{"observed_at": row[0], "sources": _unpack(row[1])} for row in conn.execute(
+            "SELECT hour,payload FROM system_hourly WHERE hour>=? AND hour<=? ORDER BY hour", (cutoff, _stamp(now)),
+        )]
     result["alerts"] = [_unpack(r[0]) for r in conn.execute(
         "SELECT payload FROM system_alerts WHERE observed_at>=? AND observed_at<=? ORDER BY id DESC LIMIT 100",
         (since, _stamp(now)),

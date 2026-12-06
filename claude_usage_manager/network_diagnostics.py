@@ -64,6 +64,7 @@ class TcpRow:
     pid: int
     state: int
     remote: bytes
+    local: bytes = b""
 
 
 def _require_windows():
@@ -121,7 +122,8 @@ def _decode_table(raw: bytes, family: int) -> list[TcpRow]:
         row = row_type.from_buffer_copy(raw, 4 + i * width)
         remote = (row.remote_addr.to_bytes(4, "little") if family == AF_INET
                   else bytes(row.remote_addr))
-        result.append(TcpRow(row.pid, row.state, remote))
+        local = row.local_addr.to_bytes(4, "little") if family == AF_INET else bytes(row.local_addr)
+        result.append(TcpRow(row.pid, row.state, remote, local))
     return result
 
 
@@ -181,7 +183,7 @@ def _error_code(exc: Exception) -> str:
     return f"winerror_{code}" if isinstance(code, int) else type(exc).__name__
 
 
-def collect(process_reader=_read_processes, tcp_reader=_read_tcp) -> dict:
+def collect(process_reader=_read_processes, tcp_reader=_read_tcp, *, observe_routes=None) -> dict:
     started = time.perf_counter()
     stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     data = {"observed_at": stamp, "status": "unavailable", "errors": {},
@@ -214,6 +216,9 @@ def collect(process_reader=_read_processes, tcp_reader=_read_tcp) -> dict:
         results = _summarize(rows, owners)
         for a in AGENTS:
             data["agents"][a][key] = results[a]
+    if observe_routes is not None:
+        observe_routes(((owners[row.pid], row) for rows in tables.values() for row in rows
+                        if row.pid in owners and row.state == 5), tables.keys())
     if tables:
         data["status"] = "partial" if data["errors"] or data["process_churn"] else "ok"
     data["collection_ms"] = round((time.perf_counter() - started) * 1000, 2)

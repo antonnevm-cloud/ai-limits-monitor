@@ -16,8 +16,8 @@ from .network_diagnostics import AGENTS
 from .network_local import diagnostic_snapshot
 from .network_incidents import SIGNALS
 from .network_pulse import SOURCE_READY, Pulse, TRANSPORT, timestamp
-from .network_service import HOURLY_DAYS, RAW_DAYS, history, read_config, write_config
-from .network_system_view import REASONS, SystemPage, health_text, interpretation, source_name
+from .network_service import HOURLY_DAYS, RAW_DAYS, history, local_interface_names, read_config, write_config
+from .network_system_view import REASONS, SCOPE_REASONS, SystemPage, health_text, interpretation, source_name
 from .qt_theme import build_stylesheet
 from .toggle_switch import ToggleSwitch
 
@@ -74,7 +74,7 @@ def pulse_caption(pulse: Pulse) -> str:
     if pulse.origin == "system" or pulse.reason in {"system_coverage", "system_pending"}:
         return REASONS.get(pulse.reason, "Общесистемная проблема")
     if pulse.reason == "clear":
-        return "Норма"
+        return "Без обнаруженных проблем"
     if pulse.reason in PULSE_LABELS:
         return PULSE_LABELS[pulse.reason] + (f" · {pulse.events} событий" if pulse.events else "")
     count = f"{pulse.events} за {pulse.minutes} мин"
@@ -97,6 +97,10 @@ def pulse_tooltip(pulse: Pulse) -> str:
     lines = [caption]
     if details:
         lines.append(details)
+    if pulse.internet_scope:
+        scope_note = SCOPE_REASONS.get(pulse.internet_scope.get("reason"))
+        if scope_note:
+            lines.append(scope_note)
     if pulse.observed_at:
         lines.append(f"Последний замер: {_local_time(pulse.observed_at)}")
     return "\n".join(lines)
@@ -342,7 +346,7 @@ class NetworkDialog(QDialog):
         self.metric_grid.setSpacing(10)
         self.metric_cards = []
         self.metrics = {}
-        for key, title in (("state", "Сеть"), ("collector", "Сборщик"),
+        for key, title in (("state", "Интернет и агенты"), ("collector", "Сборщик"),
                            ("sources", "Покрытие журналов"), ("last", "Последний успешный замер")):
             card, layout = _card()
             label = _label(title, "MetricLabel")
@@ -361,6 +365,11 @@ class NetworkDialog(QDialog):
         self.reason.setWordWrap(True)
         self.reason.hide()
         root.addWidget(self.reason)
+        self.internet_route = _label("Ожидается замер маршрута.", "StatusText")
+        self.internet_route.setTextFormat(Qt.TextFormat.PlainText)
+        self.internet_route.setWordWrap(True)
+        root.addWidget(self.internet_route)
+        self._interface_names = {}
 
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
@@ -459,8 +468,8 @@ class NetworkDialog(QDialog):
         layout.addLayout(form)
         right.addWidget(settings_card)
         info_card, layout = _card("Что сохраняется")
-        info = _label("Время замеров, количество соединений и категории событий. "
-                      "В исходном виде журналы и содержимое трафика не сохраняются.", "Muted")
+        info = _label("Замеры интернет-интерфейсов и категории событий агентов. "
+                      "Маршруты и соединения хранятся как обезличенные итоги.", "Muted")
         info.setWordWrap(True)
         layout.addWidget(info)
         right.addWidget(info_card)
@@ -539,10 +548,10 @@ class NetworkDialog(QDialog):
         self.diag_text.setReadOnly(True)
         self.diag_text.setPlaceholderText("Запусти диагностику, чтобы посмотреть локальные счетчики, маршруты и соединения.")
         layout.addWidget(self.diag_text)
-        self.tabs.addTab(diagnostics, "Диагностика")
+        self.tabs.addTab(diagnostics, "Дополнительно")
         self.system_page = SystemPage()
         self.system_page.period_changed.connect(self._system_period_changed)
-        self.tabs.addTab(self.system_page, "Система")
+        self.tabs.addTab(self.system_page, "Интернет")
         self.timer = QTimer(self)
         self.timer.setInterval(10000)
         self.timer.timeout.connect(self.refresh)
@@ -625,6 +634,10 @@ class NetworkDialog(QDialog):
             self.refresh()
             return
         if pulse.origin == "sources":
+            if pulse.internet_scope and pulse.reason in {"system_coverage", "system_pending"}:
+                self.tabs.setCurrentWidget(self.system_page)
+                self.refresh()
+                return
             self.tabs.setCurrentIndex(3)
             self.refresh()
             return
@@ -645,8 +658,7 @@ class NetworkDialog(QDialog):
             item.get("minutes", 15), item["origin"], details=item,
         ))
 
-    @staticmethod
-    def _finding_label(item):
+    def _finding_label(self, item):
         if item["origin"] == "system":
             label = {"red": "Серьезный", "yellow": "Предупреждение", "gray": "Наблюдение"}[item["level"]]
             reasons = {"retransmissions": ("Повторы TCP", "retransmitted_segments"),
@@ -658,7 +670,7 @@ class NetworkDialog(QDialog):
             count = values.get(metric)
             if metric in {"rx_error", "tx_error"}:
                 count = (count or 0) + values.get(metric.replace("error", "drop"), 0)
-            scope = source_name(item.get("source"), item.get("kind"))
+            scope = self._interface_names.get(item.get("source")) or source_name(item.get("source"), item.get("kind"))
             return label, f"{name} · {scope}", f"{count} за 5 мин" if count is not None else "Данные в отчете"
         category = CATEGORIES.get(item.get("category"), item.get("category", "Событие"))
         label = {"quota": "Ограничение", "access": "Доступ", "service": "Ответ сервиса",
@@ -673,18 +685,34 @@ class NetworkDialog(QDialog):
         if previous_time and current_time and previous_time > current_time:
             return
         self._state = pulse
-        title = "Наблюдение" if pulse.origin == "system" and pulse.level == "gray" else LEVEL_LABELS[pulse.level]
+        title = {"gray": "Мало данных", "red": "Проблема"}.get(pulse.level, LEVEL_LABELS[pulse.level])
+        if pulse.origin == "system" and pulse.level == "gray":
+            title = "Наблюдение"
         self.metrics["state"].setText(title)
         self.metrics["state"].setStyleSheet(f"color: {LEVEL_COLORS[pulse.level]};")
         collector = {"collecting": "Активен", "disabled": "Выключен", "stale": "Нет свежего замера",
                      "waiting": "Ожидает замера"}.get(pulse.collector_status, "Данные недоступны")
         self.metrics["collector"].setText(collector)
-        main_text = health_text(pulse.details) if pulse.origin == "system" and pulse.details else pulse_caption(pulse)
+        main_text = pulse_caption(pulse)
+        if pulse.origin == "system" and pulse.details:
+            main_text = health_text(pulse.details, label=self._interface_names.get(pulse.details.get("source")))
         self.reason.setText(main_text)
         self.reason.setVisible(pulse.level != "green")
+        scope = pulse.internet_scope or {}
+        names = [self._interface_names.get(row["id"]) or source_name(row["id"], row["kind"])
+                 for row in scope.get("interfaces", []) if row["included"]]
+        if names:
+            text = "Маршрут: " + ", ".join(names)
+            direct = sum(row["direct"] for row in scope.get("agents", {}).values())
+            text += f" · Прямых соединений агентов: {direct}"
+            if scope.get("status") != "known":
+                text += " · " + SCOPE_REASONS.get(scope.get("reason"), "Покрытие ограничено.")
+        else:
+            text = SCOPE_REASONS.get(scope.get("reason"), "Ожидается замер маршрута.")
+        self.internet_route.setText(text)
         self._findings = pulse.findings
         _fill(self.findings, [self._finding_label(item) for item in self._findings]
-              or [("—", "Подтвержденных проблем нет", "Доступные данные отражены выше")])
+              or [("", "Подтвержденных проблем нет", "")])
         detail = pulse_tooltip(pulse)
         if pulse.details and pulse.details.get("detected_at"):
             detail += f'\nОбнаружено: {_local_time(pulse.details["detected_at"])}.'
@@ -700,11 +728,13 @@ class NetworkDialog(QDialog):
     def _query(self):
         return (self.period.currentData(), self.event_period.currentData(),
                 self.agent_filter.currentData(), self.category_filter.currentData(), self._event_until,
-                self.system_page.period.currentData())
+                self.system_page.period.currentData(), self.system_page.archive_button.isChecked())
 
     def _load_history(self, query):
-        overview_minutes, event_minutes, agent, category, until, system_hours = query
-        overview = self.history_fn(self.folder, hours=overview_minutes // 60, system_hours=system_hours)
+        overview_minutes, event_minutes, agent, category, until, system_hours, archived = query
+        overview = self.history_fn(self.folder, hours=overview_minutes // 60, system_hours=system_hours,
+                                   archived_system=archived)
+        overview["_local_names"] = local_interface_names(self.folder)
         if event_minutes == overview_minutes and not agent and not category and until is None:
             return query, overview, overview
         filtered = self.history_fn(self.folder, hours=(event_minutes + 59) // 60,
@@ -737,13 +767,15 @@ class NetworkDialog(QDialog):
 
     def render_history(self, data, filtered=None):
         filtered = data if filtered is None else filtered
+        self._interface_names = data.get("_local_names", {})
+        data = {key: value for key, value in data.items() if key != "_local_names"}
         self._data = {"overview": data, "filtered_events": filtered["incidents"]}
         if report := data.get("diagnostic"):
             state = Pulse(**report)
             self.render_state(state)
             self.state_loaded.emit(state)
         self.system_page.render(data.get("system"), enabled=data["enabled"],
-                                stale=data["status"] in {"stale", "read_error"})
+                                stale=data["status"] in {"stale", "read_error"}, aliases=self._interface_names)
         with QSignalBlocker(self.enabled):
             self.enabled.setChecked(data["enabled"])
         latest = data.get("latest") or {}

@@ -5,7 +5,7 @@ from datetime import datetime
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QSignalBlocker, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QComboBox, QFrame, QHeaderView, QHBoxLayout, QLabel, QScrollArea,
+from PySide6.QtWidgets import (QComboBox, QFrame, QHeaderView, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .network_system import measurements
@@ -36,6 +36,23 @@ INTERFACE_FIELDS = {
     "rx_discard_ratio": "Доля отброшенных при приеме",
 }
 PLOT_COLORS = ("#4d9dff", "#72cc8c", "#e7ae6a", "#b58cff")
+ROUTE_REASONS = {
+    "default_route": "Выход по умолчанию", "broad_route": "Полный маршрут через сеть",
+    "agent_socket": "Маршрут соединения агента",
+    "observed_internet_path": "Относится к интернет-подключению",
+    "no_matching_internet_route": "Маршрут интернета не использует интерфейс",
+    "fallback_default": "Запасной маршрут",
+    "equal_route_metrics": "Несколько маршрутов с одинаковой метрикой",
+    "inactive": "Интерфейс неактивен", "loopback": "Локальный обмен",
+}
+SCOPE_REASONS = {
+    "agent_path_unresolved": "Путь части соединений агентов не установлен. Возможен локальный обмен или прокси.",
+    "route_coverage_limited": "Таблица не подтверждает единственный маршрут для всей области наблюдения.",
+    "no_direct_agent_socket": "Есть маршрут выхода. Прямых установленных соединений агентов пока не видно.",
+    "routing_unavailable": "Таблица маршрутов Windows недоступна.",
+    "no_observed_route": "Маршрут выхода в интернет не определен.",
+    "observed_internet_path": "Маршрут подтвержден текущей таблицей и наблюдаемыми соединениями.",
+}
 
 
 def source_name(key, kind=None):
@@ -52,7 +69,7 @@ def display_number(value, name):
     return f"{value:,}".replace(",", " ")
 
 
-def health_text(health):
+def health_text(health, *, label=None):
     reason = REASONS.get(health.get("reason"), REASONS["system_coverage"])
     source = health.get("source")
     if not source:
@@ -70,7 +87,8 @@ def health_text(health):
     suffix = " · Проверяем восстановление" if health.get("recovering") else ""
     seconds = health.get("seconds")
     duration = f" ({seconds:.1f} с)".replace(".", ",") if seconds else ""
-    return f"{reason} · {source_name(source, health.get('kind'))} · За 5 мин{duration}: {values}{suffix}"
+    name = label or source_name(source, health.get("kind"))
+    return f"{reason} · {name} · За 5 мин{duration}: {values}{suffix}"
 
 
 def interpretation(health):
@@ -94,7 +112,9 @@ def interpretation(health):
                           "Если приложения теряют связь, сравни время с журналом событий."))
     if health.get("confidence") == "confirmed_metric":
         limit = health.get("threshold")
-        scope = "Весь компьютер." if health.get("kind") == "tcp" else "Один сетевой интерфейс."
+        scope = ("Весь компьютер." if health.get("kind") == "tcp" else
+                 "Счетчики наблюдаемого интернет-интерфейса." if health.get("scope_mode") == "internet" else
+                 "Один сетевой интерфейс.")
         return (f"{scope} Отклонение держится в двух окнах. Порог в каждом: {limit}. "
                 "Сравни соседние интервалы и события приложений. Конкретный процесс по этому замеру не определен.")
     return ""
@@ -199,6 +219,7 @@ class SystemPage(QScrollArea):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
         self.data = {}
+        self.aliases = {}
         self.selected = None
         self.status = QLabel()
         self.status.setObjectName("PageTitle")
@@ -247,12 +268,29 @@ class SystemPage(QScrollArea):
         self.changes = _table(("Время", "Интерфейс", "Состояние", "Изменение"))
         self.changes.setMinimumHeight(150)
         layout.addWidget(self.changes)
-        layout.addWidget(QLabel("Общесистемные предупреждения"))
+        layout.addWidget(QLabel("Предупреждения о подключении"))
         self.alerts = _table(("Время", "Уровень", "Причина", "Источник"))
         self.alerts.setMinimumHeight(130)
         layout.addWidget(self.alerts)
+        scope_button = QPushButton("Как выбраны интерфейсы")
+        scope_button.setCheckable(True)
+        self.scope_table = _table(("Интерфейс", "Наблюдение", "Основание"))
+        self.scope_table.setMinimumHeight(170)
+        self.scope_table.hide()
+        scope_button.toggled.connect(self.scope_table.setVisible)
+        layout.addWidget(scope_button)
+        layout.addWidget(self.scope_table)
+        self.archive_button = QPushButton("История прежней области")
+        self.archive_button.setCheckable(True)
+        self.archive_button.toggled.connect(lambda: self.period_changed.emit())
+        layout.addWidget(self.archive_button)
+
+    def local_name(self, key, kind=None):
+        return self.aliases.get(key) or source_name(key, kind)
 
     def focus(self, details):
+        if self.archive_button.isChecked():
+            self.archive_button.setChecked(False)
         self.selected = (details or {}).get("source")
         if self.selected:
             self.period.setCurrentIndex(0)
@@ -266,53 +304,71 @@ class SystemPage(QScrollArea):
         if self.selected and self.selected != self.interface.currentData():
             self._selected_reason = (details or {}).get("reason")
 
-    def render(self, data, *, enabled, stale=False):
+    def render(self, data, *, enabled, stale=False, aliases=None):
         self.data = data or {}
+        self.aliases = aliases or {}
+        scope = self.data.get("scope") or {}
+        archived = self.archive_button.isChecked()
         health = self.data.get("health") or {}
         self.evidence.hide()
-        if not enabled:
+        if archived:
+            self.status.setText("Справочно: история прежней области мониторинга")
+        elif not scope:
+            self.status.setText("Ожидается замер интернет-маршрута.")
+        elif not enabled:
             self.status.setText("Сбор выключен. Показана сохраненная история.")
         elif stale:
             self.status.setText("Системные данные устарели. Показана сохраненная история.")
         else:
             summary = health_text(health)
             if health.get("source"):
-                name = source_name(health["source"], health.get("kind"))
+                name = self.local_name(health["source"], health.get("kind"))
                 severity = {"red": "Серьезная проблема", "yellow": "Предупреждение",
                             "gray": "Наблюдение"}.get(health["level"], "Состояние")
                 self.status.setText(f"{severity} · {name}")
-                self.evidence.setText(summary + "\n" + interpretation(health))
+                self.evidence.setText(health_text(health, label=name) + "\n" + interpretation(health))
                 self.evidence.show()
             else:
-                self.status.setText(summary)
+                self.status.setText(SCOPE_REASONS.get(scope.get("reason"), summary)
+                                    if health.get("level") == "gray" else summary)
         name = self.selected or self.interface.currentData() or "ipv4"
-        sources = {"ipv4": "tcp", "ipv6": "tcp"}
-        sources.update({row["id"]: row["kind"] for row in self.data.get("interfaces", [])})
-        for entry in self.data.get("series", []):
+        if archived:
+            self.display_series = self.data.get("previous_area", []) if scope else self.data.get("series", [])
+            sources = {"ipv4": "tcp", "ipv6": "tcp"}
+        else:
+            self.display_series = self.data.get("series", []) if scope else []
+            sources = {row["id"]: row["kind"] for row in self.data.get("interfaces", [])} if scope else {}
+        for entry in self.display_series:
             for key, source in entry["sources"].items():
                 sources.setdefault(key, source["kind"])
         with QSignalBlocker(self.interface):
             self.interface.clear()
             for key, kind in sources.items():
-                self.interface.addItem(source_name(key, kind), key)
+                self.interface.addItem(self.local_name(key, kind), key)
             self.interface.setCurrentIndex(max(0, self.interface.findData(name)))
         self.selected = None
         self._display()
         changes = [
-            (self._time(item["observed_at"]), source_name(item["interface"], item["kind"]),
+            (self._time(item["observed_at"]), self.local_name(item["interface"], item["kind"]),
              OPERATIONS.get(item["after"], "Неизвестно"), OPERATIONS.get(item["before"], "Неизвестно"))
-            for item in self.data.get("changes", [])
+            for item in self.data.get("changes", []) if archived or item["interface"] in sources
         ]
-        changes.extend(("последний замер", source_name(item["id"], item["kind"]),
+        changes.extend(("последний замер", self.local_name(item["id"], item["kind"]),
                         OPERATIONS.get(item["status"], "Неизвестно"), "") for item in self.data.get("interfaces", []))
         _fill(self.changes, changes)
         _fill(self.alerts, [(self._time(item["observed_at"]),
                              {"green": "Восстановление", "yellow": "Предупреждение", "red": "Серьезная проблема"}[item["level"]],
                              REASONS.get(item.get("cleared", item["reason"]), item["reason"])
-                             + (" · прежняя методика" if not item.get("method") else ""),
-                             source_name(item.get("source"), item.get("kind"))
+                             + (" · прежняя область" if item.get("scope_mode") != "internet" else ""),
+                             self.local_name(item.get("source"), item.get("kind"))
                              if item.get("source") else "")
-                            for item in self.data.get("alerts", [])])
+                            for item in self.data.get("alerts", []) if archived or item.get("scope_mode") == "internet"])
+        _fill(self.scope_table, [
+            (self.local_name(row["id"], row["kind"]), "Включен" if row["included"] else "Исключен",
+             ", ".join(ROUTE_REASONS[reason] for reason in row["evidence"])
+             if row["included"] else ROUTE_REASONS.get(row["reason"], "Маршрут не подтвержден"))
+            for row in scope.get("interfaces", [])
+        ])
 
     @staticmethod
     def _time(stamp):
@@ -320,7 +376,9 @@ class SystemPage(QScrollArea):
 
     def _display(self):
         key = self.interface.currentData()
-        self.trend.set_series(self.data.get("series", []), key, self.data.get("series_hours", 1))
+        archived = self.archive_button.isChecked()
+        self.trend.set_series(getattr(self, "display_series", []), key,
+                              1 if archived else self.data.get("series_hours", 1))
         selection = getattr(self, "_selected_reason", None)
         selected = {
             "retransmissions": "retransmitted_segments", "connection_resets": "established_resets",
@@ -338,7 +396,7 @@ class SystemPage(QScrollArea):
             self.trend.fields = {name: self.trend.fields[name]}
         self.legend.setText(" · ".join(f'<span style="color:{color}">{label}</span>'
                                      for color, label in zip(PLOT_COLORS, self.trend.fields.values())))
-        pair = self.data.get("windows", {}).get(self.window_selector.currentData(), {})
+        pair = {} if archived else self.data.get("windows", {}).get(self.window_selector.currentData(), {})
         current = pair.get("current", {}).get(key)
         previous = pair.get("previous", {}).get(key)
         values = measurements(current) if current else {}

@@ -10,9 +10,11 @@ from claude_usage_manager import network_diagnostics as nd
 def test_native_row_layout_and_ipv4_byte_order():
     assert ct.sizeof(nd._Tcp4) == 24
     assert ct.sizeof(nd._Tcp6) == 56
-    row = nd._Tcp4(state=5, remote_addr=0x0100007f, pid=42)
+    row = nd._Tcp4(state=5, remote_addr=0x0100007f, local_addr=0x0200007f, pid=42)
     raw = b"\x01\x00\x00\x00" + bytes(row)
-    assert nd._decode_table(raw, nd.AF_INET) == [nd.TcpRow(42, 5, b"\x7f\x00\x00\x01")]
+    assert nd._decode_table(raw, nd.AF_INET) == [
+        nd.TcpRow(42, 5, b"\x7f\x00\x00\x01", b"\x7f\x00\x00\x02")
+    ]
     with pytest.raises(ValueError):
         nd._decode_table(raw[:-1], nd.AF_INET)
 

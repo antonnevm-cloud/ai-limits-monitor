@@ -18,8 +18,9 @@ import time
 import zlib
 
 from .network_diagnostics import AGENTS, _verify_db, collect
-from .network_counters import system_sample
+from .network_counters import interface_snapshot, system_sample
 from .network_incidents import CORRELATION_SECONDS, correlate, incident_report
+from .network_internet import collect_internet
 from .network_pulse import COOLDOWN_MINUTES, WINDOW_MINUTES, Pulse, evaluate, sample_status
 from . import network_system_history
 
@@ -191,7 +192,7 @@ def _diagnostic(conn, config, latest, scan, now, system=None):
         ]
     return evaluate({"status": status, "latest": latest, "incidents": events, "incident_scan": scan,
                      "system": network_system_history.read_health(conn) if system is None else system,
-                     **config}, now=now)
+                     "internet_only": True, **config}, now=now)
 
 
 def _pulse_payload(pulse):
@@ -199,6 +200,19 @@ def _pulse_payload(pulse):
     payload["coverage"] = list(payload["coverage"])
     payload["findings"] = list(payload["findings"])
     return payload
+
+
+def local_interface_names(folder: Path) -> dict:
+    """Names are for the local UI only, outside history and export."""
+    path = folder / DB_NAME
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            row = conn.execute("SELECT key FROM system_identity WHERE id=1").fetchone()
+        if not row:
+            return {}
+        return {opaque: alias for opaque, _, alias in (interface_snapshot(row[0]) or {}).values() if alias}
+    except (OSError, sqlite3.Error, ValueError):
+        return {}
 
 
 def read_pulse(folder: Path, *, now: datetime | None = None) -> Pulse:
@@ -222,7 +236,8 @@ def read_pulse(folder: Path, *, now: datetime | None = None) -> Pulse:
 
 def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
             now: datetime | None = None, agent: str = "", category: str = "",
-            minutes: int | None = None, system_hours: int | None = None, include_system: bool = True) -> dict:
+            minutes: int | None = None, system_hours: int | None = None, include_system: bool = True,
+            archived_system: bool = False) -> dict:
     """Read bounded aggregated history. No scanning source logs and no writes."""
     if (not 1 <= hours <= 168 or not 1 <= incident_limit <= 200 or
             (minutes is not None and not 1 <= minutes <= hours * 60) or
@@ -284,7 +299,9 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
                 result["incidents"][index] = correlate([event], nearby)[0]
             result["incident_scan"] = _read_scan(folder)
             if include_system:
-                result["system"] = network_system_history.report(conn, now=now, hours=system_hours or hours)
+                result["system"] = network_system_history.report(
+                    conn, now=now, hours=system_hours or hours, archived=archived_system,
+                )
                 result["diagnostic"] = _pulse_payload(_diagnostic(
                     conn, config, result["latest"], result["incident_scan"], now, result["system"]["health"],
                 ))
@@ -297,7 +314,7 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
 
 class NetworkCollector:
     """Optional worker, managed by BackendService; only one writer per data folder."""
-    def __init__(self, folder: Path, *, sample_fn=collect, incident_fn=incident_report, system_fn=system_sample):
+    def __init__(self, folder: Path, *, sample_fn=None, incident_fn=incident_report, system_fn=None):
         self.folder = folder
         self._sample_fn = sample_fn
         self._incident_fn = incident_fn
@@ -338,10 +355,13 @@ class NetworkCollector:
                     if not config["enabled"]:
                         return
                     try:
-                        sample = self._sample_fn()
                         if key is None:
                             key = network_system_history.identity_key(self.folder / DB_NAME)
-                        system = self._system_fn(key)
+                        if self._sample_fn is None and self._system_fn is None:
+                            sample, system = collect_internet(key)
+                        else:
+                            sample = (self._sample_fn or collect)()
+                            system = (self._system_fn or system_sample)(key)
                         store_retained(self.folder, sample, system=system, interval=config["interval_seconds"])
                         if time.monotonic() >= next_incidents:
                             next_incidents = time.monotonic() + INCIDENT_REFRESH_SECONDS

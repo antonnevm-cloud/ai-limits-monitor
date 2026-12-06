@@ -130,7 +130,7 @@ def test_additive_migration_reopen_health_and_local_history(tmp_path):
     assert reopened["system"]["alerts"][0]["reason"] == "retransmissions"
     assert len({a["level"] for a in reopened["system"]["alerts"]}) == len(reopened["system"]["alerts"])
     assert reopened["system"]["windows"]["5"]["current"]["ipv4"]["seconds"] == 300
-    assert s.read_pulse(tmp_path, now=NOW).level == "red"
+    assert s.read_pulse(tmp_path, now=NOW).level == "gray"  # legacy TCP counters are reference only
     assert "uptime_ms" not in json.dumps(reopened["system"]) and "InterfaceGuid" not in json.dumps(reopened)
     server = LocalApiServer(lambda: {}, port=0, network=lambda: s.history(tmp_path, hours=48, now=NOW))
     server.start()
