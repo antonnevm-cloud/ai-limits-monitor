@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QFr
                                QWidget, QHeaderView)
 
 from .network_diagnostics import AGENTS
+from .network_active import report as active_report
+from .network_active_view import ActivePanel, internet_text, result_label, services_text
 from .network_local import diagnostic_snapshot
 from .network_incidents import SIGNALS
 from .network_pulse import SOURCE_READY, Pulse, TRANSPORT, timestamp
@@ -54,6 +56,11 @@ PULSE_LABELS = {
     "partial": "Частичное покрытие", "coverage": "Недостаточно данных",
     "sample_unavailable": "Замер недоступен",
     "clear": "Без обнаруженных проблем",
+    "internet_ok": "Интернет · Норма",
+    "internet_slow": "Интернет · Высокая задержка",
+    "internet_dns": "Интернет · Ошибка DNS",
+    "internet_unreachable": "Интернет · Внешние пробы недоступны",
+    "internet_pending": "Интернет · Проверка выполняется",
 }
 LEVEL_LABELS = {"gray": "Недостаточно данных", "green": "Норма", "yellow": "Предупреждение", "red": "Серьезная проблема"}
 LEVEL_COLORS = {"gray": "#a8b1c0", "green": "#72cc8c", "yellow": "#edbf66", "red": "#f57980"}
@@ -71,6 +78,8 @@ SOURCE_HELP = {
 
 
 def pulse_caption(pulse: Pulse) -> str:
+    if pulse.reason == "link_clear":
+        return "Интернет · Интерфейс в норме"
     if pulse.origin == "system" or pulse.reason in {"system_coverage", "system_pending"}:
         return REASONS.get(pulse.reason, "Общесистемная проблема")
     if pulse.reason == "clear":
@@ -86,7 +95,8 @@ def pulse_caption(pulse: Pulse) -> str:
 
 
 def pulse_tooltip(pulse: Pulse) -> str:
-    caption = health_text(pulse.details) if pulse.origin == "system" and pulse.details else pulse_caption(pulse)
+    caption = (health_text(pulse.details) if pulse.origin == "system" and pulse.details and pulse.reason != "link_clear"
+               else pulse_caption(pulse))
     if pulse.level in {"red", "yellow"}:
         severity = "Серьезная проблема" if pulse.level == "red" else "Предупреждение"
         caption = f"{severity} · {caption}"
@@ -95,6 +105,10 @@ def pulse_tooltip(pulse: Pulse) -> str:
         threshold = "6 однотипных у агента или по 3 у двух" if pulse.level == "red" else "3 однотипных у агента"
         details = f"Подтверждено журналом агента. Порог за 15 мин: {threshold}."
     lines = [caption]
+    if pulse.origin == "active":
+        if (pulse.details or {}).get("ms") is not None:
+            lines.append(f'Ответ на внешние пробы: {pulse.details["ms"]} мс')
+        lines.append("Измерены общедоступные ресурсы через сетевые правила Windows.")
     if details:
         lines.append(details)
     if pulse.internet_scope:
@@ -550,8 +564,18 @@ class NetworkDialog(QDialog):
         layout.addWidget(self.diag_text)
         self.tabs.addTab(diagnostics, "Дополнительно")
         self.system_page = SystemPage()
+        self.active_internet = result_label()
+        self.system_page.widget().layout().insertWidget(0, self.active_internet)
         self.system_page.period_changed.connect(self._system_period_changed)
         self.tabs.addTab(self.system_page, "Интернет")
+        self.active_panel = ActivePanel(folder, self.refresh)
+        self.tabs.addTab(self.active_panel, "Сетевая безопасность")
+        self.service_status = result_label()
+        service_page = QWidget()
+        service_layout = QVBoxLayout(service_page)
+        service_layout.addWidget(self.service_status)
+        service_layout.addStretch()
+        self.tabs.addTab(_scroll(service_page), "ИИ-сервисы")
         self.timer = QTimer(self)
         self.timer.setInterval(10000)
         self.timer.timeout.connect(self.refresh)
@@ -628,13 +652,18 @@ class NetworkDialog(QDialog):
         self.refresh()
 
     def focus_pulse(self, pulse, *, until=None):
+        if pulse.origin == "active":
+            self.tabs.setCurrentWidget(self.system_page)
+            self.system_page.verticalScrollBar().setValue(0)
+            self.refresh()
+            return
         if pulse.origin == "system":
             self.system_page.focus(pulse.details)
             self.tabs.setCurrentWidget(self.system_page)
             self.refresh()
             return
         if pulse.origin == "sources":
-            if pulse.internet_scope and pulse.reason in {"system_coverage", "system_pending"}:
+            if pulse.internet_scope and pulse.reason in {"system_coverage", "system_pending", "internet_pending"}:
                 self.tabs.setCurrentWidget(self.system_page)
                 self.refresh()
                 return
@@ -694,10 +723,10 @@ class NetworkDialog(QDialog):
                      "waiting": "Ожидает замера"}.get(pulse.collector_status, "Данные недоступны")
         self.metrics["collector"].setText(collector)
         main_text = pulse_caption(pulse)
-        if pulse.origin == "system" and pulse.details:
+        if pulse.origin == "system" and pulse.details and pulse.reason != "link_clear":
             main_text = health_text(pulse.details, label=self._interface_names.get(pulse.details.get("source")))
         self.reason.setText(main_text)
-        self.reason.setVisible(pulse.level != "green")
+        self.reason.setVisible(pulse.level != "green" or pulse.origin in {"system", "active"})
         scope = pulse.internet_scope or {}
         names = [self._interface_names.get(row["id"]) or source_name(row["id"], row["kind"])
                  for row in scope.get("interfaces", []) if row["included"]]
@@ -735,6 +764,7 @@ class NetworkDialog(QDialog):
         overview = self.history_fn(self.folder, hours=overview_minutes // 60, system_hours=system_hours,
                                    archived_system=archived)
         overview["_local_names"] = local_interface_names(self.folder)
+        overview["_active_local"] = active_report(self.folder, details=True)
         if event_minutes == overview_minutes and not agent and not category and until is None:
             return query, overview, overview
         filtered = self.history_fn(self.folder, hours=(event_minutes + 59) // 60,
@@ -768,7 +798,12 @@ class NetworkDialog(QDialog):
     def render_history(self, data, filtered=None):
         filtered = data if filtered is None else filtered
         self._interface_names = data.get("_local_names", {})
-        data = {key: value for key, value in data.items() if key != "_local_names"}
+        active = data.get("_active_local")
+        if active is not None:
+            self.active_panel.render(active, data["enabled"])
+            self.active_internet.setText(internet_text(active))
+            self.service_status.setText(services_text(active))
+        data = {key: value for key, value in data.items() if key not in {"_local_names", "_active_local"}}
         self._data = {"overview": data, "filtered_events": filtered["incidents"]}
         if report := data.get("diagnostic"):
             state = Pulse(**report)

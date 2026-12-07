@@ -8,7 +8,7 @@ WINDOWS = (5, 15, 60)
 MIN_COVERAGE_SECONDS = 180
 MIN_PACKETS = 1000
 ALERT_GRACE_SECONDS = 300
-METHOD_VERSION = 2
+METHOD_VERSION = 3
 REFERENCE_MINIMUM = 24
 REFERENCE_HOURS = 6
 RATE_SCALE = 1000
@@ -251,7 +251,7 @@ def system_health(rows, latest, previous_health=None, references=None, link_refe
     available = (interfaces is not None and any(source["kind"] == "tcp" for source in fresh_sources.values())
                  and any(source["kind"] in {"physical", "virtual", "tunnel"} for source in fresh_sources.values()))
     if scope is not None:
-        available = scope["status"] == "known" and bool(recent)
+        available = bool(recent)
     base = {"observed_at": latest["observed_at"], "level": "gray", "reason": "system_coverage",
             "method": METHOD_VERSION, "findings": findings}
     if scope is not None:
@@ -273,7 +273,8 @@ def system_health(rows, latest, previous_health=None, references=None, link_refe
         else:
             head["detected_at"] = head["confirmed_at"]
         return {**base, **head}
-    if (available or scope and recent) and adequate_a.intersection(adequate_b):
+    adequate = adequate_a if scope is not None else adequate_a.intersection(adequate_b)
+    if available and adequate:
         previous_stamp = (previous_health or {}).get("confirmed_at")
         if previous_stamp and previous_health.get("level") in {"yellow", "red"} and previous_health.get("source") in recent and (
             0 <= (now - datetime.fromisoformat(previous_stamp)).total_seconds() < ALERT_GRACE_SECONDS
@@ -287,7 +288,7 @@ def system_health(rows, latest, previous_health=None, references=None, link_refe
             base["cleared"] = previous_health["reason"]
         if any(not finding["profile"]["ready"] or finding["elevated"] for finding in findings):
             return {**base, **findings[0]}
-        return {**base, "level": "green", "reason": "clear"} if available else base
+        return {**base, "level": "green", "reason": "clear"}
     if findings:
         return {**base, **findings[0]}
     return base

@@ -9,6 +9,8 @@ TRANSPORT = frozenset({
     "dns", "timeout", "connection_reset", "connection_refused", "tls",
     "disconnected", "reconnect",
 })
+ACTIVE_LEVELS = {"ok": ("green", "internet_ok"), "slow": ("yellow", "internet_slow"),
+                 "dns": ("yellow", "internet_dns"), "all_failed": ("yellow", "internet_unreachable")}
 WINDOW_MINUTES = 15
 COOLDOWN_MINUTES = 5
 SOURCE_READY = {"available", "no_events"}
@@ -188,8 +190,20 @@ def evaluate(snapshot: dict, *, now: datetime | None = None) -> Pulse:
         return Pulse(system["level"], system["reason"], minutes=5, origin="system", details=system, **meta)
     if agent.level in {"red", "yellow"}:
         return agent
+    active = snapshot.get("active") or {}
+    active_status = active.get("status")
+    if active_status in ACTIVE_LEVELS and (active_status == "ok" or active.get("confirmations", 0) >= 2):
+        level, reason = ACTIVE_LEVELS[active_status]
+        observed_at = datetime.fromtimestamp(active["at"], timezone.utc).isoformat()
+        return Pulse(level, reason, origin="active", observed_at=observed_at,
+                     details={"ms": active.get("ms"), "confirmations": active.get("confirmations", 1)},
+                     **{key: value for key, value in meta.items() if key != "observed_at"})
     if not fresh or system.get("level") != "green":
         meta["observed_at"] = system.get("observed_at") or agent.observed_at
-        return Pulse("gray", system.get("reason", "system_coverage") if fresh else "system_coverage",
+        reason = "internet_pending" if active_status == "pending" else (
+            system.get("reason", "system_coverage") if fresh else "system_coverage"
+        )
+        return Pulse("gray", reason,
                      origin="sources", details=system, **meta)
-    return replace(agent, origin="sources") if agent.level == "gray" else agent
+    meta["observed_at"] = system["observed_at"]
+    return Pulse("green", "link_clear", minutes=5, origin="system", details=system, **meta)

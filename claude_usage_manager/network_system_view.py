@@ -329,8 +329,7 @@ class SystemPage(QScrollArea):
                 self.evidence.setText(health_text(health, label=name) + "\n" + interpretation(health))
                 self.evidence.show()
             else:
-                self.status.setText(SCOPE_REASONS.get(scope.get("reason"), summary)
-                                    if health.get("level") == "gray" else summary)
+                self.status.setText(f"Пассивные счетчики · {summary}")
         name = self.selected or self.interface.currentData() or "ipv4"
         if archived:
             self.display_series = self.data.get("previous_area", []) if scope else self.data.get("series", [])

@@ -19,6 +19,7 @@ import zlib
 
 from .network_diagnostics import AGENTS, _verify_db, collect
 from .network_counters import interface_snapshot, system_sample
+from .network_active import ActiveWorker, pulse_state as active_pulse_state
 from .network_incidents import CORRELATION_SECONDS, correlate, incident_report
 from .network_internet import collect_internet
 from .network_pulse import COOLDOWN_MINUTES, WINDOW_MINUTES, Pulse, evaluate, sample_status
@@ -177,7 +178,7 @@ def _read_scan(folder: Path) -> dict | None:
         return None
 
 
-def _diagnostic(conn, config, latest, scan, now, system=None):
+def _diagnostic(conn, config, latest, scan, now, system=None, *, folder=None):
     status = sample_status(config, latest, now)
     events = []
     if config["enabled"]:
@@ -190,8 +191,11 @@ def _diagnostic(conn, config, latest, scan, now, system=None):
                 (since, _iso(now)),
             )
         ]
+    system = network_system_history.read_health(conn) if system is None else system
+    signature = (system.get("scope") or {}).get("diagnostic_signature")
+    active = active_pulse_state(folder, signature, now) if folder is not None and status == "collecting" else None
     return evaluate({"status": status, "latest": latest, "incidents": events, "incident_scan": scan,
-                     "system": network_system_history.read_health(conn) if system is None else system,
+                     "system": system, "active": active,
                      "internet_only": True, **config}, now=now)
 
 
@@ -228,7 +232,7 @@ def read_pulse(folder: Path, *, now: datetime | None = None) -> Pulse:
             _verify_db(conn, create=False)
             row = conn.execute("SELECT payload FROM samples ORDER BY id DESC LIMIT 1").fetchone()
             latest = json.loads(row[0]) if row else None
-            return _diagnostic(conn, config, latest, _read_scan(folder), now)
+            return _diagnostic(conn, config, latest, _read_scan(folder), now, folder=folder)
     except (OSError, sqlite3.Error, ValueError, zlib.error):
         return Pulse("gray", "read_error", origin="sources", collector_status="read_error",
                      evaluated_at=now.isoformat())
@@ -304,6 +308,7 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
                 )
                 result["diagnostic"] = _pulse_payload(_diagnostic(
                     conn, config, result["latest"], result["incident_scan"], now, result["system"]["health"],
+                    folder=folder,
                 ))
     except (OSError, sqlite3.Error, ValueError, zlib.error):
         result["status"] = "read_error"
@@ -348,36 +353,46 @@ class NetworkCollector:
             with _writer_lock(self.folder) as acquired:
                 if not acquired:
                     return
-                next_incidents = 0.0
-                key = None
-                while not self._stop.is_set():
-                    config = read_config(self.folder)
-                    if not config["enabled"]:
-                        return
-                    try:
-                        if key is None:
-                            key = network_system_history.identity_key(self.folder / DB_NAME)
-                        if self._sample_fn is None and self._system_fn is None:
-                            sample, system = collect_internet(key)
-                        else:
-                            sample = (self._sample_fn or collect)()
-                            system = (self._system_fn or system_sample)(key)
-                        store_retained(self.folder, sample, system=system, interval=config["interval_seconds"])
-                        if time.monotonic() >= next_incidents:
-                            next_incidents = time.monotonic() + INCIDENT_REFRESH_SECONDS
-                            # Scan only the latest hour; overlap covers restarts and pauses.
-                            evidence = self._incident_fn(hours=1, db=self.folder / DB_NAME, limit=200)
-                            retain_incidents(self.folder, evidence)
-                            status = {key: evidence[key] for key in
-                                      ("since", "until", "coverage", "matched_events", "details_truncated")}
-                            # The same lock ensures only this process writes the fixed temp file.
-                            tmp = self.folder / "network-incidents-status.tmp"
-                            tmp.write_text(json.dumps(status), encoding="utf-8")
-                            os.replace(tmp, self.folder / "network-incidents-status.json")
-                        self._last_error = None
-                    except Exception as exc:
-                        # Keep safe type only; never dump exception bodies from source logs.
-                        self._last_error = type(exc).__name__
-                    self._stop.wait(config["interval_seconds"])
+                active = ActiveWorker(self.folder)
+                active.start()
+                try:
+                    self._collect(active)
+                finally:
+                    active.finish()
         except OSError as exc:
             self._last_error = type(exc).__name__
+
+    def _collect(self, active) -> None:
+        next_incidents = 0.0
+        key = None
+        while not self._stop.is_set():
+            config = read_config(self.folder)
+            if not config["enabled"]:
+                return
+            try:
+                if key is None:
+                    key = network_system_history.identity_key(self.folder / DB_NAME)
+                if self._sample_fn is None and self._system_fn is None:
+                    sample, system = collect_internet(key)
+                else:
+                    sample = (self._sample_fn or collect)()
+                    system = (self._system_fn or system_sample)(key)
+                active.set_route((system.get("scope") or {}).get("diagnostic_signature"))
+                store_retained(self.folder, sample, system=system, interval=config["interval_seconds"])
+                if time.monotonic() >= next_incidents:
+                    next_incidents = time.monotonic() + INCIDENT_REFRESH_SECONDS
+                    # Scan only the latest hour; overlap covers restarts and pauses.
+                    evidence = self._incident_fn(hours=1, db=self.folder / DB_NAME, limit=200)
+                    retain_incidents(self.folder, evidence)
+                    status = {key: evidence[key] for key in
+                              ("since", "until", "coverage", "matched_events", "details_truncated")}
+                    # The same lock ensures only this process writes the fixed temp file.
+                    tmp = self.folder / "network-incidents-status.tmp"
+                    tmp.write_text(json.dumps(status), encoding="utf-8")
+                    os.replace(tmp, self.folder / "network-incidents-status.json")
+                self._last_error = None
+            except Exception as exc:
+                # Keep safe type only; never dump exception bodies from source logs.
+                self._last_error = type(exc).__name__
+                active.set_route(None)
+            self._stop.wait(config["interval_seconds"])

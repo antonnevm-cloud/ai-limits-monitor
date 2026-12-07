@@ -122,8 +122,9 @@ def test_storage_skips_unrelated_interfaces_and_keeps_old_history(tmp_path):
             "uptime_ms": (i+100)*60_000, "tcp": {},
             "interfaces": {"office": {"kind": "tunnel", "status": 1, "counters": link_counters(i*601, i*200)}},
         })
-    scope = pick([make_route("0.0.0.0/0", 1)],
-                 [peer("codex", "192.168.1.2", "8.8.8.8")], {addr("192.168.1.2"): {1}})
+    scope = pick([make_route("0.0.0.0/0", 1)], [
+        peer("codex", "192.168.1.2", "8.8.8.8"), peer("claude", "127.0.0.1", "127.0.0.1"),
+    ], {addr("192.168.1.2"): {1}})
     for i in range(13):
         when = NOW - timedelta(minutes=12-i)
         base["observed_at"] = when.isoformat(timespec="milliseconds")
@@ -138,7 +139,9 @@ def test_storage_skips_unrelated_interfaces_and_keeps_old_history(tmp_path):
         })
     result = service.history(tmp_path, now=NOW, system_hours=1, archived_system=True)
     assert result["samples"] == 15
-    assert service.read_pulse(tmp_path, now=NOW).level == "gray"  # No agent log coverage in this fixture.
+    pulse = service.read_pulse(tmp_path, now=NOW)
+    assert (pulse.level, pulse.reason) == ("green", "link_clear")
+    assert pulse.internet_scope["status"] == "partial"
     assert result["system"]["health"]["level"] == "green"
     assert {key for row in result["system"]["series"] for key in row["sources"]} == {"uplink"}
     assert {key for row in result["system"]["previous_area"] for key in row["sources"]} == {"office"}

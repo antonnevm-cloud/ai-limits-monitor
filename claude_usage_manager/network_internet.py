@@ -153,8 +153,26 @@ def determine_scope(interfaces, routing, peers, families, key):
         status, reason = "partial", "no_direct_agent_socket"
     else:
         status, reason = "known", "observed_internet_path"
+    diagnostic_signature = None
+    if broad_paths:
+        digest = hashlib.blake2s(key=key, digest_size=12)
+        route_interfaces = {route.luid for route in broad_paths}
+        for path in sorted(broad_paths, key=lambda route: (route.luid, route.network.version,
+                           int(route.network.network_address), route.network.prefixlen, route.next_hop)):
+            digest.update(path.luid.to_bytes(8, "little"))
+            digest.update(path.network.network_address.packed)
+            digest.update(bytes((path.network.version, path.network.prefixlen)))
+            digest.update(path.next_hop)
+        # IPv6 privacy addresses rotate within the same network. Only use their prefix here.
+        local_networks = {address.packed if address.version == 4 else address.packed[:8]
+                          for address, owners in addresses.items()
+                          if owners.intersection(route_interfaces) and not address.is_link_local}
+        for network in sorted(local_networks):
+            digest.update(bytes([len(network)]))
+            digest.update(network)
+        diagnostic_signature = digest.hexdigest()
     return {"mode": MODE, "status": status, "reason": reason, "interfaces": rows,
-            "agents": agent_data, "signature": signature}
+            "agents": agent_data, "signature": signature, "diagnostic_signature": diagnostic_signature}
 
 
 def collect_internet(key):
