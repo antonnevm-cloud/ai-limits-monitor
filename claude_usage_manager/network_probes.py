@@ -3,17 +3,15 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import os
-from pathlib import Path
 import secrets
 import socket
 import struct
-import subprocess
-from time import perf_counter
+from time import perf_counter, time
 from urllib.parse import quote
 
-from .network_local import local_configuration
-from .process_utils import run_hidden
+from . import APP_VERSION
+from .network_policy import direct_policy, environment_proxy, windows_json as _windows
+from .network_routes import routing_snapshot
 
 
 _HTTP = r"""
@@ -26,16 +24,28 @@ $request.ReadWriteTimeout=2500
 $request.AllowAutoRedirect=$false
 $request.UseDefaultCredentials=$false
 $request.PreAuthenticate=$false
-$request.UserAgent='AI-Limits-Monitor/3.1.4 network-diagnostics'
+$request.UserAgent="AI-Limits-Monitor/$env:AILM_PROBE_VERSION network-diagnostics"
 $request.KeepAlive=$false
-if ($request.Proxy) { $request.Proxy.Credentials=$null }
+$request.Accept=$env:AILM_PROBE_ACCEPT
+$route='windows_direct'
+try {
+  if ($request.Proxy) {
+    $request.Proxy.Credentials=$null
+    $destination=$request.Proxy.GetProxy($request.RequestUri)
+    if ($destination -and $destination -ne $request.RequestUri) { $route='windows_proxy' }
+  }
+} catch { @{error='policy_unknown'; reason='windows_https_route'} | ConvertTo-Json -Compress; return }
+if ($route -eq 'windows_direct' -and $env:AILM_PROBE_ALLOW_DIRECT -eq 'no') {
+  @{error='ipv6_direct_unavailable'; route=$route} | ConvertTo-Json -Compress
+  return
+}
 $response=$null
 $watch=[Diagnostics.Stopwatch]::StartNew()
 try {
   try { $response=$request.GetResponse() }
   catch [Net.WebException] {
     if ($_.Exception.Response) { $response=$_.Exception.Response }
-    else { @{error=[string]$_.Exception.Status} | ConvertTo-Json -Compress; return }
+    else { @{error=[string]$_.Exception.Status; route=$route} | ConvertTo-Json -Compress; return }
   }
   $ms=[math]::Round($watch.Elapsed.TotalMilliseconds,1)
   $body=''
@@ -43,12 +53,12 @@ try {
     $stream=$response.GetResponseStream()
     $reader=[IO.StreamReader]::new($stream)
     try {
-      $buffer=[char[]]::new(32768)
+      $buffer=[char[]]::new([int]$env:AILM_PROBE_LIMIT)
       $count=$reader.ReadBlock($buffer,0,$buffer.Length)
       if ($count -lt $buffer.Length) { $body=[string]::new($buffer,0,$count) }
     } finally { $reader.Dispose() }
   }
-  @{code=[int]$response.StatusCode; ms=$ms; body=$body} | ConvertTo-Json -Compress
+  @{code=[int]$response.StatusCode; ms=$ms; body=$body; route=$route} | ConvertTo-Json -Compress
 } finally {
   if ($response) { $response.Dispose() }
 }
@@ -96,47 +106,47 @@ _HTTP_ERRORS = {
 }
 
 
-def _windows(script, timeout, **values):
-    env = dict(os.environ, **{"AILM_PROBE_" + key: value for key, value in values.items()})
-    exe = Path(env.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    try:
-        script = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n" + script
-        result = run_hidden([str(exe), "-NoProfile", "-NonInteractive", "-Command", script],
-                            capture_output=True, timeout=timeout, env=env)
-        if result.returncode == 0:
-            data = json.loads(result.stdout)
-            if isinstance(data, dict):
-                return data
-    except subprocess.TimeoutExpired:
-        return {"error": "timeout"}
-    except (OSError, ValueError):
-        pass
-    return {"error": "unavailable"}
-
-
-def http(url, method="GET"):
-    value = _windows(_HTTP, 9, URL=url, METHOD=method)
+def http(url, method="GET", *, allow_direct=True, text_ip=False, feed=False):
+    if environment_proxy()["https"]:
+        return {"status": "policy_unknown", "reason": "environment_proxy"}
+    accept = "text/plain" if text_ip else "application/json" if method == "GET" else "*/*"
+    value = _windows(_HTTP, 9, URL=url, METHOD=method, VERSION=APP_VERSION,
+                     ACCEPT=accept, ALLOW_DIRECT="yes" if allow_direct else "no",
+                     LIMIT=str(1_048_576 if feed else 65_536))
+    route = value.get("route", "unknown")
     if "code" not in value:
         error = value.get("error")
-        return {"status": _HTTP_ERRORS.get(error, "timeout" if error == "timeout" else "unavailable")}
+        status = error if error in {"timeout", "policy_unknown", "ipv6_direct_unavailable"} else _HTTP_ERRORS.get(error, "unavailable")
+        return {"status": status, "route": route, "reason": value.get("reason")}
     code = value["code"]
     status = {401: "authorization", 403: "authorization", 407: "proxy_auth",
               429: "rate_limit"}.get(code, "ok" if 200 <= code < 400 else "http")
+    if feed:
+        return {"status": status, "code": code, "ms": value["ms"], "route": route, "body": value.get("body", "")}
     try:
         data = json.loads(value.get("body", ""))
     except ValueError:
         data = None
-    return {"status": status, "code": code, "ms": value["ms"],
+    if text_ip and not isinstance(data, dict):
+        data = {"ip": value.get("body", "").strip()}
+    return {"status": status, "code": code, "ms": value["ms"], "route": route,
             "data": data if isinstance(data, dict) else {}}
 
 
 def dns(domain, record="A"):
     value = _windows(_DNS, 7, DOMAIN=domain, RECORD=record)
     if "records" in value:
-        return {"status": "ok", "ms": value["ms"], "records": value["records"][:16],
+        records = value["records"][:16]
+        if record in {"A", "AAAA"}:
+            family = 4 if record == "A" else 6
+            records = [address for item in records if (address := ip_address(item, family, public=False))]
+        status = "ok" if records or record == "TXT" else "no_records"
+        return {"status": status, "ms": value["ms"], "records": records,
                 "observed": value.get("text", [])[:8]}
     error = value.get("error")
     status = {"DNS_ERROR_RCODE_NAME_ERROR": "nxdomain", "DNS_INFO_NO_RECORDS": "no_records",
+              "DNS_ERROR_RCODE_REFUSED": "rate_limit", "ERROR_TIMEOUT": "timeout",
+              "DNS_ERROR_TIMEOUT": "timeout", "WSAETIMEDOUT": "timeout",
               "timeout": "timeout", "unavailable": "unavailable"}.get(error, "dns")
     return {"status": status}
 
@@ -153,13 +163,80 @@ def ip_address(value, family=None, *, public=True):
     return None
 
 
-def external_ip(family):
-    source = "https://api.ipify.org" if family == 4 else "https://api6.ipify.org"
-    answer = http(source + "?format=json")
+def _exit_ip(source, family, *, allow_direct=True):
+    if source.endswith("ident.me"):
+        answer = http(source, allow_direct=allow_direct, text_ip=True)
+    else:
+        answer = http(source + "?format=json", allow_direct=allow_direct)
     address = ip_address(answer.pop("data", {}).get("ip"), family)
     if address is None and answer["status"] == "ok":
         answer["status"] = "invalid_response"
     return {**answer, "address": address, "scope": "process_http", "source": source}
+
+
+def _ipv6_route(answers, snapshot):
+    if snapshot is None:
+        return {"status": "ipv6_route_unknown", "addresses": None, "route": None}
+    routes, addresses = snapshot
+    available = {owner for address, owners in addresses.items()
+                 if address.version == 6 and not address.is_link_local
+                 and not address.is_loopback and not address.is_unspecified for owner in owners}
+    count = sum(address.version == 6 and not address.is_link_local
+                and not address.is_loopback and not address.is_unspecified for address in addresses)
+    destinations = [ipaddress.ip_address(record) for record in answers if ip_address(record, 6)]
+    matched = [route for route in routes if route.network.version == 6 and (
+        any(destination in route.network for destination in destinations) or
+        not destinations and not route.network.prefixlen
+    )]
+    routed = bool(matched)
+    usable = any(route.luid in available for route in matched)
+    status = ("ok" if usable else "ipv6_no_route" if not routed else
+              "ipv6_no_address" if not count else "ipv6_no_route_address")
+    return {"status": status, "addresses": count, "route": routed}
+
+
+def _ipv6_supported():
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM):
+            return True
+    except OSError:
+        return False
+
+
+def external_ip(family, *, extra_sources=False):
+    if family == 4:
+        return _exit_ip("https://api.ipify.org", 4)
+    sources = {"api6.ipify.org": "https://api6.ipify.org"}
+    if extra_sources:
+        sources["v6.ident.me"] = "https://v6.ident.me"
+    support = _ipv6_supported()
+    snapshot = routing_snapshot() if support else None
+    checks = {}
+    result = {}
+    for domain, source in sources.items():
+        answer = dns(domain, "AAAA")
+        local = _ipv6_route(answer.get("records", ()), snapshot)
+        if not support:
+            local["status"] = "unsupported"
+        probe = _exit_ip(source, 6, allow_direct=local["status"] == "ok")
+        result = probe
+        record_status = answer["status"] if answer.get("records") else (
+            "no_records" if answer["status"] == "ok" else answer["status"]
+        )
+        checks[domain] = {"aaaa": record_status, "dns_ms": answer.get("ms"), "local": local,
+                          "transport": probe["status"], "transport_route": probe.get("route"),
+                          "ms": probe.get("ms")}
+        if probe["address"]:
+            break
+    if not result["address"]:
+        probe_status = result["status"]
+        if probe_status == "ipv6_direct_unavailable":
+            result["status"] = local["status"]
+        elif record_status == "ok" and local["status"] in {"ipv6_no_route", "ipv6_no_address", "ipv6_no_route_address"}:
+            result["status"] = local["status"]
+    return {**result, "system_support": support, "checks": checks}
 
 
 def _clean_text(value):
@@ -193,31 +270,50 @@ def ownership(address):
             "ptr_status": ptr["status"], "country_basis": "RIR registration", "source": "RIPEstat / Windows DNS"}
 
 
-def reputation(address):
-    sources = {"bl.spamcop.net": "Адреса отправителей нежелательной почты"}
-    status = "unsupported"
+_DRONEBL_CODES = {2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 255}
+REPUTATION_SOURCES = (
+    ("SpamCop", "bl.spamcop.net", "Адреса отправителей нежелательной почты", frozenset({2})),
+    ("DroneBL", "dnsbl.dronebl.org", "Источники автоматизированных злоупотреблений", frozenset(_DRONEBL_CODES)),
+)
+
+
+def reputation(address, *, extra_sources=False, drop=None):
+    family = ipaddress.ip_address(address).version
     results = []
-    if ipaddress.ip_address(address).version == 4:
-        for zone, purpose in sources.items():
-            query = ".".join(reversed(address.split("."))) + "." + zone
+    for name, zone, purpose, codes in REPUTATION_SOURCES[:2 if extra_sources else 1]:
+        match = None
+        status = "unsupported"
+        if family == 4:
+            prefix = ".".join(reversed(address.split(".")))
+            query = prefix + "." + zone
             answer = dns(query)
-            records = answer.get("records", [])
-            if "127.0.0.2" in records:
+            match = next((f"127.0.0.{code}" for code in sorted(codes)
+                          if f"127.0.0.{code}" in answer.get("records", ())), None)
+            if match:
                 status = "listed"
             elif answer["status"] == "nxdomain":
-                status = "no_match"
+                control = dns("2.0.0.127." + zone)
+                status = "no_match" if "127.0.0.2" in control.get("records", ()) else (
+                    "unavailable" if control["status"] in {"ok", "nxdomain", "no_records"} else control["status"]
+                )
             elif answer["status"] == "ok":
                 status = "invalid_response"
             else:
                 status = answer["status"]
-            results.append({"source": zone, "purpose": purpose, "status": status,
-                            "match": "127.0.0.2" if status == "listed" else None})
+        results.append({"name": name, "source": zone, "purpose": purpose, "status": status,
+                        "families": [4], "match": match, "checked_at": int(time())})
+    if drop is not None:
+        results.append(drop)
+    statuses = {row["status"] for row in results} - {"unsupported"} or {"unsupported"}
+    status = ("listed" if "listed" in statuses else "no_match" if statuses == {"no_match"}
+              else "unsupported" if statuses == {"unsupported"} else "partial")
     return {"status": status, "address": address, "lists": results}
 
 
 def dns_health():
     resolvers = _windows(_RESOLVERS, 8)
-    checks = {name: dns(name) for name in ("www.cloudflare.com", "www.microsoft.com")}
+    checks = {f"{name} · {record}": dns(name, record)
+              for name in ("www.cloudflare.com", "www.microsoft.com") for record in ("A", "AAAA")}
     source = "whoami.ds.akahelp.net"
     whoami = dns(source, "TXT")
     return {"status": "ok" if any(item["status"] == "ok" for item in checks.values()) else "dns",
@@ -258,16 +354,10 @@ def stun_response(response, transaction):
     return None
 
 
-def _permits_direct_probe():
-    settings = local_configuration()
-    proxies = settings["proxy_environment_present"]
-    return (settings["wininet_proxy_enabled"] is False and settings["pac_value_present"] is False
-            and not any(proxies.get(key) for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY")))
-
-
 def direct_quality():
-    if not _permits_direct_probe():
-        return {"status": "proxy_policy", "source": "www.cloudflare.com"}
+    policy = direct_policy()
+    if policy.status != "ok":
+        return {"status": policy.status, "reason": policy.reason, "source": "www.cloudflare.com"}
     resolved = dns("www.cloudflare.com")
     address = next((candidate for answer in resolved.get("records", ())
                     if (candidate := ip_address(answer, 4))), None)
@@ -285,12 +375,15 @@ def direct_quality():
     responses = echo.get("responses", [])
     received = sum(result["status"] == "Success" for result in responses)
     return {"status": tcp["status"], "source": "www.cloudflare.com", "tcp": tcp,
-            "icmp": {"sent": len(responses), "received": received, "status": echo.get("error", "ok")}}
+            "icmp": {"sent": len(responses), "received": received,
+                     "rtt_ms": [result["ms"] for result in responses if result["status"] == "Success"],
+                     "status": echo.get("error", "ok")}}
 
 
 def stun():
-    if not _permits_direct_probe():
-        return {"status": "proxy_policy", "source": STUN_HOST}
+    policy = direct_policy()
+    if policy.status != "ok":
+        return {"status": policy.status, "reason": policy.reason, "source": STUN_HOST}
     try:
         resolved = dns(STUN_HOST)
         address = next((candidate for answer in resolved.get("records", ())

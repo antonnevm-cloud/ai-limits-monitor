@@ -802,7 +802,17 @@ class NetworkDialog(QDialog):
         if active is not None:
             self.active_panel.render(active, data["enabled"])
             self.active_internet.setText(internet_text(active))
-            self.service_status.setText(services_text(active))
+            agent_events = {}
+            for event in data["incidents"]:
+                agent = event.get("agent")
+                if not agent:
+                    continue
+                entries = agent_events.setdefault(agent, [])
+                if len(entries) < 3:
+                    category = CATEGORIES.get(event.get("category"), "сетевое событие")
+                    entries.append(f'{_local_time(event.get("observed_at"))} · {category}')
+            scope = (data.get("diagnostic") or {}).get("internet_scope") or {}
+            self.service_status.setText(services_text(active, agent_events, scope.get("agents")))
         data = {key: value for key, value in data.items() if key not in {"_local_names", "_active_local"}}
         self._data = {"overview": data, "filtered_events": filtered["incidents"]}
         if report := data.get("diagnostic"):

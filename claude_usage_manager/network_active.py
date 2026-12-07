@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime
 import json
+import math
 import os
 import sqlite3
 import statistics
@@ -12,6 +13,7 @@ import threading
 import time
 
 from . import network_probes as probes
+from .network_reputation import check_drop
 
 
 POLICY_VERSION = 1
@@ -37,6 +39,7 @@ TARGETS = ("https://www.cloudflare.com/robots.txt", "https://www.microsoft.com/r
 RETRYABLE = {"dns", "proxy_dns", "tcp", "tls", "connection_closed", "timeout",
              "http", "rate_limit", "proxy_auth", "unavailable", "udp_timeout", "udp_error",
              "all_failed", "remote_error"}
+SKIPPED = {"policy_unknown", "policy_restricted", "unsupported"}
 
 
 def read_settings(folder):
@@ -54,6 +57,7 @@ def read_settings(folder):
     return {
         "enabled": type(raw.get("policy_version")) is int and raw["policy_version"] == POLICY_VERSION
                    and raw.get("enabled") is True,
+        "extra_sources": raw.get("extra_sources") is True,
         "categories": {name: categories.get(name) is True for name in INTERVALS},
         "intervals": {name: min(7 * 86400, max(MINIMUMS[name], intervals[name]))
                       if type(intervals.get(name)) is int else default for name, default in INTERVALS.items()},
@@ -177,7 +181,7 @@ def _outages(rows):
                 if not outages or outages[-1]["start"] != start:
                     outages.append({"start": start, "end": None, "minimum_seconds": 0})
                 outages[-1]["minimum_seconds"] = row["at"] - start
-        else:
+        elif row["status"] in {"ok", "slow"}:
             if start is not None and outages and outages[-1]["start"] == start:
                 outages[-1]["end"] = row["at"]
             start = None
@@ -199,13 +203,20 @@ def report(folder, *, details=False):
                     and (rows := _rows(conn, epoch, job, 1))}
             result["jobs"] = jobs
             if details:
-                browser = _rows(conn, epoch, "browser", 1)
+                browser = _rows(conn, epoch, "browser", 12)
                 result["browser"] = browser[0] if browser else None
+                result["browser_modes"] = {
+                    mode: row for mode in ("local", "external")
+                    if (row := next((item for item in browser if item.get("mode", "local") == mode), None)) is not None
+                }
                 result["address_history"] = {job: _address_history(conn, job) for job in ("ipv4", "ipv6")}
                 result["recent"] = {job: _rows(conn, epoch, job, 12) for job in jobs if job != "internet"}
                 samples = _rows(conn, epoch, "internet", 1440) if "internet" in jobs else []
                 result["outages"] = _outages(samples)
                 result["quality"] = _quality(samples)
+                result["timeline"] = samples[:12]
+                result["last_internet_success"] = next((row["at"] for row in samples
+                                                        if row["status"] in {"ok", "slow"}), None)
     except (sqlite3.Error, ValueError):
         pass
     return result
@@ -215,13 +226,16 @@ def _quality(rows):
     per_target = {}
     for target in TARGETS:
         observations = [row["targets"][target] for row in rows
-                        if target in row.get("targets", {})]
+                        if target in row.get("targets", {}) and row["targets"][target]["status"] not in SKIPPED]
         times = [probe["ms"] for probe in reversed(observations)
                  if probe["status"] == "ok" and "ms" in probe]
         differences = [abs(a - b) for a, b in zip(times, times[1:])]
+        ordered = sorted(times)
         per_target[target] = {
             "requests": len(observations), "failed": sum(probe["status"] != "ok" for probe in observations),
             "median_ms": round(statistics.median(times), 1) if times else None,
+            "mean_ms": round(statistics.fmean(times), 1) if times else None,
+            "p95_ms": ordered[math.ceil(0.95 * len(ordered)) - 1] if ordered else None,
             "variation_ms": round(statistics.median(differences), 1) if differences else None,
         }
     return per_target
@@ -238,6 +252,8 @@ def _internet():
         status = "slow" if len(healthy) == len(TARGETS) and min(healthy) >= 1000 else "ok"
     elif any("code" in item and item["status"] != "proxy_auth" for item in targets.values()):
         status = "remote_error"
+    elif any(item["status"] in SKIPPED or item["status"] == "proxy_auth" for item in targets.values()):
+        status = "policy_unknown"
     elif all(item["status"] == "dns" for item in targets.values()):
         status = "dns"
     else:
@@ -262,7 +278,7 @@ def _provider(job):
     return {"status": "ok" if reached else public["status"], "public": public, "official": official}
 
 
-def _run_job(job, address):
+def _run_job(job, address, *, extra_sources=False, db=None):
     if job == "internet":
         return _internet()
     if job == "dns":
@@ -274,8 +290,11 @@ def _run_job(job, address):
     if job in AGENTS:
         return _provider(job)
     if job in {"ipv4", "ipv6"}:
-        return probes.external_ip(int(job[-1]))
-    return (probes.ownership if job.startswith("ownership") else probes.reputation)(address)
+        return probes.external_ip(int(job[-1]), extra_sources=extra_sources)
+    if job.startswith("ownership"):
+        return probes.ownership(address)
+    drop = check_drop(db, address, probes.http) if extra_sources and db is not None else None
+    return probes.reputation(address, extra_sources=extra_sources, drop=drop)
 
 
 class ActiveWorker:
@@ -348,6 +367,9 @@ class ActiveWorker:
                 interval = settings["intervals"][category]
                 retries = previous.get("retries", 0)
                 changed = address is not None and address != previous.get("address")
+                changed = changed or (job == "ipv6" or category == "reputation") and bool(previous) and (
+                    bool(previous.get("extra_sources")) != settings["extra_sources"]
+                )
                 at = previous.get("at", 0)
                 earliest = at + max(interval, min(6 * 3600, interval * 2**retries))
                 if at and now < earliest and not changed and not (
@@ -358,13 +380,15 @@ class ActiveWorker:
             else:
                 return False, epoch
         self._next_attempt[job] = time.monotonic() + min(60, MINIMUMS[category])
-        result = _run_job(job, address)
+        result = _run_job(job, address, extra_sources=settings["extra_sources"], db=self.folder / DB_NAME)
         current = read_settings(self.folder)
         if self.stop.is_set() or self._signature != signature or not current["enabled"] or not current["categories"][category]:
             return True, epoch
         if job == "internet":
             result["confirmations"] = (previous.get("confirmations", 0) + 1
                                        if previous.get("status") == result["status"] else 1)
+        if job == "ipv6" or category == "reputation":
+            result["extra_sources"] = settings["extra_sources"]
         failed = result["status"] in RETRYABLE
         retries = min(retries + 1, 4) if failed else 0
         delay = min(6 * 3600, interval * 2**retries) if retries else interval
