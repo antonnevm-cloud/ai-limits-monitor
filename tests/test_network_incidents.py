@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -101,3 +102,21 @@ def test_grok_technical_only_and_never_context(tmp_path):
     assert status["status"] == "available"
     assert len(events) == 1 and events[0]["category"] == "connection_reset"
     assert "SENTINEL" not in json.dumps([status,events])
+
+
+def test_antigravity_selected_service_errors_and_custom_technical_log(tmp_path):
+    profile = tmp_path / "custom-profile"
+    logs = profile / "log"
+    logs.mkdir(parents=True)
+    cli = logs / "cli-test.log"
+    custom = tmp_path / "explicit.log"
+    stamp = (NOW - dt.timedelta(seconds=10)).strftime("W%m%d %H:%M:%S") + ".001111 12 "
+    cli.write_text(stamp + "aicode_fallback.go:117] context deadline exceeded PRIVATE_ERROR\n"
+                   + stamp + "conversation.go:22] status code: 429 PRIVATE_PROMPT\n", encoding="utf-8")
+    custom.write_text(stamp + "http_client.go:2] HTTP 503 PRIVATE_ACCOUNT\n", encoding="utf-8")
+    for path in (cli, custom):
+        os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+    status, events = ni.antigravity_cli_source(profile, SINCE, NOW, extra_log=custom)
+    assert (status["status"], status["connection"], status["matched"]) == ("partial", "available", 2)
+    assert {event["category"] for event in events} == {"timeout", "http_503"}
+    assert "PRIVATE" not in json.dumps([status, events])

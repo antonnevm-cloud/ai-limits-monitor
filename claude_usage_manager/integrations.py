@@ -34,8 +34,15 @@ def remove_all() -> dict[str, str]:
     """Вернуть прежние строки состояния Claude Code и agy и снять автозапуск этой копии."""
     from .antigravity_quota import remove_antigravity_statusline
     from .claude_local import remove_statusline_command
+    from . import claude_telemetry
 
     report: dict[str, str] = {}
+    try:
+        if claude_telemetry.read_config(data_dir()):
+            claude_telemetry.disable(data_dir())
+            report["claude-code-diagnostics"] = "off"
+    except OSError:
+        report["claude-code-diagnostics"] = "error"
     connections = provider_settings.load_connections()
     claude = [provider_settings.provider_profile("claude", connections["claude"]) / "settings.json"]
     claude.append(Path.home() / ".claude" / "settings.json")

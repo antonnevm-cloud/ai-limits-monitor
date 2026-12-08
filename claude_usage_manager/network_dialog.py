@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QScrollArea,
                                QSizePolicy, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget, QHeaderView)
@@ -16,12 +16,13 @@ from .network_diagnostics import AGENTS
 from .network_active import report as active_report
 from .network_active_view import ActivePanel, internet_text, result_label, services_text
 from .network_local import diagnostic_snapshot
-from .network_incidents import SIGNALS
-from .network_pulse import SOURCE_READY, Pulse, TRANSPORT, timestamp
-from .network_service import HOURLY_DAYS, RAW_DAYS, history, local_interface_names, read_config, write_config
+from .network_pulse import Pulse, TRANSPORT, timestamp
+from .network_service import (HOURLY_DAYS, RAW_DAYS, history, local_interface_names,
+                              read_antigravity_log, read_config, write_config)
 from .network_system_view import REASONS, SCOPE_REASONS, SystemPage, health_text, interpretation, source_name
 from .qt_theme import build_stylesheet
 from .toggle_switch import ToggleSwitch
+from . import claude_telemetry, provider_settings
 
 AGENT_NAMES = dict(zip(AGENTS, ("Claude", "Codex", "Grok", "Antigravity")))
 SOURCE_NAMES = {
@@ -40,15 +41,18 @@ STATUS = {
     "partial_tail": "Прочитан конец журнала", "unsupported": "Нет поддержки",
     "sample_unavailable": "Замер недоступен",
     "no_events": "Нет новых ошибок", "inactive": "Неактивен", "client_stopped": "Не запущен",
+    "new_session": "Нужна новая сессия", "waiting_first_event": "Ожидает первое событие",
+    "receiver_unavailable": "Приемник недоступен", "invalid_config": "Ошибка настройки",
 }
 CATEGORIES = {
     "dns": "DNS", "timeout": "Таймаут", "connection_reset": "Сброс соединения",
     "connection_refused": "Отказ в соединении", "tls": "TLS",
     "disconnected": "Разрыв соединения", "reconnect": "Переподключение",
+    "request_ok": "Успешный запрос", "request_error": "Ошибка без категории",
+    "http_error": "Ошибка HTTP", "retries_exhausted": "Попытки исчерпаны",
 }
-for category, _ in SIGNALS:
-    if category.startswith("http_"):
-        CATEGORIES[category] = "HTTP " + category.removeprefix("http_")
+for code in (401, 403, 429, 500, 502, 503, 504, 529):
+    CATEGORIES[f"http_{code}"] = f"HTTP {code}"
 
 PULSE_LABELS = {
     "disabled": "Сбор выключен", "waiting": "Недостаточно данных",
@@ -74,7 +78,61 @@ SOURCE_HELP = {
     "cannot_read_log": "Проверь доступ к выбранному профилю.",
     "bounded_coverage": "Доступен только ограниченный участок журнала.",
     "log_clock": "Время записей отличается от системного.",
+    "cli_selected_components": "Распознаны технические записи выбранных компонентов.",
+    "missing_cli_log": "В профиле CLI пока нет технического журнала.",
+    "disabled_in_settings": "Сбор отключен в настройках.",
+    "not_configured": "Для Claude Code требуется включить локальную диагностику.",
+    "new_session": "Приемник запущен. Для экспорта открой новую сессию с указанной командой.",
+    "waiting_first_event": "Получены служебные записи. Запрос к модели еще не наблюдался.",
+    "receiver_unavailable": "Проверь, что сборщик запущен, сбор включен и порт 43189 свободен.",
+    "invalid_config": "Файл настройки приемника поврежден или содержит неожиданные параметры.",
+    "no_transport_events": "В выбранном окне нет распознанных ошибок.",
 }
+SOURCE_DETAILS = {
+    "claude_code": ("OpenTelemetry (технические события) через локальный приемник",
+                    "Запросы, результаты, длительность, коды HTTP, транспортные ошибки и повторные попытки",
+                    "Успешные HTTP-коды и категории, которых нет в событиях клиента", "Запросы и ошибки",
+                    "Включи приемник и запусти новую обычную сессию с локальными настройками."),
+    "claude_desktop_main": ("Основной технический журнал Claude Desktop",
+                            "Выбранные транспортные ошибки, коды HTTP 401, 403, 429 и 5xx",
+                            "Успешные запросы и полный цикл повторов", "Выборочные ошибки",
+                            "При отсутствии данных проверь, запущен ли Claude Desktop."),
+    "codex_technical": ("Технический журнал SQLite, чтение выбранных компонентов",
+                        "Транспортные ошибки, ограничение запросов, авторизация и ошибки сервиса при наличии записи",
+                        "Успешные запросы и полный цикл повторов", "Выборочные ошибки",
+                        "При отсутствии данных проверь профиль Codex."),
+    "grok_technical": ("Локальный структурированный журнал Grok Build",
+                       "Транспортные ошибки, ограничение запросов, авторизация и ошибки сервиса при наличии записи",
+                       "Успешные запросы и полный цикл повторов", "Выборочные ошибки",
+                       "При отсутствии данных проверь профиль Grok Build."),
+    "antigravity_cli": ("Технические журналы CLI и ACP (связь с редактором)",
+                        "Транспортные ошибки, таймауты и ошибки, явно записанные выбранными компонентами",
+                        "Успешные запросы, полный цикл повторов и полное покрытие кодов HTTP", "Частичное",
+                        "Проверь профиль CLI или укажи технический файл, заданный через --log-file."),
+    "antigravity_main": ("Основной технический журнал настольного Antigravity",
+                         "Выбранные транспортные ошибки и явно указанные коды HTTP",
+                         "Успешные запросы и полное покрытие запросов к моделям", "Выборочные ошибки",
+                         "Проверь работу настольного Antigravity и каталог его профиля."),
+}
+SOURCE_DETAILS["codex_logs_2"] = SOURCE_DETAILS["codex_technical"]
+SOURCE_DETAILS["grok_unified_log"] = SOURCE_DETAILS["grok_technical"]
+
+
+def _category_label(category):
+    if category.startswith("http_") and category[5:].isdigit():
+        return "HTTP " + category[5:]
+    return CATEGORIES.get(category, category)
+
+
+def _source_state(row):
+    status = row.get("connection", row["status"])
+    if status in {"available", "partial"}:
+        return "Подключен, есть события" if row.get("matched") or row["source"] == "claude_code" else "Подключен"
+    if status == "not_configured":
+        return "Требуется настройка"
+    if status == "no_events" and row["source"] == "claude_code":
+        return "Подключен, нет новых событий"
+    return STATUS.get(status, status)
 
 
 def pulse_caption(pulse: Pulse) -> str:
@@ -153,7 +211,8 @@ def _event_type(category):
         return "Лимит запросов"
     if category in {"http_401", "http_403"}:
         return "Доступ"
-    return "Ответ сервиса"
+    return {"request_ok": "Успех", "request_error": "Причина неизвестна",
+            "retries_exhausted": "Повторные попытки"}.get(category, "Ответ сервиса")
 
 
 def _value(value):
@@ -297,6 +356,7 @@ class NetworkDialog(QDialog):
         self._diagnostics = None
         self._events = []
         self._overview_rows = []
+        self._source_rows = []
         self._event_until = None
         self.setWindowTitle("Сеть - AI Limits Monitor")
         self.resize(1220, 800)
@@ -505,15 +565,36 @@ class NetworkDialog(QDialog):
 
         sources = QWidget()
         layout = QVBoxLayout(sources)
+        layout.addWidget(QLabel("Источники диагностических событий"))
+        self.coverage = _table(("Источник", "Подключение", "Последняя запись", "Покрытие"))
+        self.coverage.setMinimumHeight(190)
+        self.coverage.currentCellChanged.connect(self._show_source_detail)
+        layout.addWidget(self.coverage)
+        self.source_notes = _label("", "Muted")
+        self.source_notes.setTextFormat(Qt.TextFormat.PlainText)
+        self.source_notes.setWordWrap(True)
+        layout.addWidget(self.source_notes)
+        source_actions = QHBoxLayout()
+        self.claude_diagnostics = QPushButton()
+        self.claude_diagnostics.clicked.connect(self._toggle_claude_diagnostics)
+        self.copy_claude_launch = QPushButton("Скопировать команду запуска")
+        self.copy_claude_launch.clicked.connect(self._copy_claude_launch)
+        self.pick_antigravity_log = QPushButton("Выбрать журнал CLI")
+        self.pick_antigravity_log.clicked.connect(self._pick_antigravity_log)
+        self.clear_antigravity_log = QPushButton("Использовать журнал профиля")
+        self.clear_antigravity_log.clicked.connect(lambda: self._save_antigravity_log(""))
+        for action in (self.claude_diagnostics, self.copy_claude_launch,
+                       self.pick_antigravity_log, self.clear_antigravity_log):
+            source_actions.addWidget(action)
+        source_actions.addStretch()
+        layout.addLayout(source_actions)
+        self.source_feedback = _label("", "Muted")
+        self.source_feedback.setTextFormat(Qt.TextFormat.PlainText)
+        self.source_feedback.setWordWrap(True)
+        layout.addWidget(self.source_feedback)
         layout.addWidget(QLabel("Последний снимок TCP-соединений"))
         self.agents = _table(("Агент", "Процессы", "IPv4 установлено", "IPv6 установлено", "IPv4 loopback"))
         layout.addWidget(self.agents)
-        layout.addWidget(QLabel("Покрытие источников диагностических журналов"))
-        self.coverage = _table(("Источник", "Состояние", "Последняя запись", "Совпадения"))
-        layout.addWidget(self.coverage)
-        self.source_notes = _label("", "Muted")
-        self.source_notes.setWordWrap(True)
-        layout.addWidget(self.source_notes)
 
         incidents = QWidget()
         self.event_page = incidents
@@ -553,7 +634,7 @@ class NetworkDialog(QDialog):
         self.event_detail.setWordWrap(True)
         layout.addWidget(self.event_detail)
         self.tabs.addTab(incidents, "События")
-        self.tabs.addTab(sources, "Источники")
+        self.tabs.addTab(_scroll(sources), "Источники")
 
         diagnostics = QWidget()
         self.diagnostic_page = diagnostics
@@ -642,6 +723,69 @@ class NetworkDialog(QDialog):
             self.interval.setValue(config["interval_seconds"])
             self.status.setText("Не удалось сохранить интервал.")
         self.refresh()
+
+    def _toggle_claude_diagnostics(self):
+        active = claude_telemetry.read_config(self.folder)
+        try:
+            if active:
+                claude_telemetry.disable(self.folder)
+                message = "Локальный экспорт отключен. Запускай следующие сессии обычной командой."
+            else:
+                claude_telemetry.check_settings(provider_settings.provider_profile("claude"), Path.cwd())
+                claude_telemetry.configure(self.folder)
+                message = "Настройки готовы. Скопируй команду и открой новую рабочую сессию из терминала."
+        except ValueError as exc:
+            if str(exc) == "receiver_proxy_conflict":
+                message = "У действующего прокси нет обхода для 127.0.0.1. Приемник не настроен."
+            else:
+                message = "Обнаружена действующая настройка телеметрии или управляемая политика Claude Code."
+        except OSError:
+            message = "Не удалось изменить файл локальной диагностики Claude Code."
+        self.source_feedback.setText(message)
+        self._show_source_detail(self.coverage.currentRow())
+        self.refresh()
+
+    def _copy_claude_launch(self):
+        path = str(self.folder / claude_telemetry.CLAUDE_SETTINGS).replace("'", "''")
+        QApplication.clipboard().setText(f"claude --settings '{path}'")
+        self.source_feedback.setText("Команда для PowerShell скопирована.")
+
+    def _pick_antigravity_log(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Выбрать технический журнал Antigravity CLI", "",
+                                             "Технический журнал (*.log)")
+        if path:
+            self._save_antigravity_log(path)
+
+    def _save_antigravity_log(self, path):
+        try:
+            write_config(self.folder, read_config(self.folder)["enabled"], antigravity_cli_log=path)
+            self.source_feedback.setText("Путь сохранен. Сборщик применит настройку при чтении журналов.")
+        except (OSError, ValueError):
+            self.source_feedback.setText("Не удалось сохранить путь к техническому журналу.")
+        self._show_source_detail(self.coverage.currentRow())
+        self.refresh()
+
+    def _show_source_detail(self, row, *_args):
+        source = self._source_rows[row] if 0 <= row < len(self._source_rows) else {}
+        key = source.get("source")
+        claude = key == "claude_code"
+        agy = key == "antigravity_cli"
+        configured = claude and bool(claude_telemetry.read_config(self.folder))
+        self.claude_diagnostics.setText("Выключить приемник" if configured else "Настроить приемник")
+        self.claude_diagnostics.setVisible(claude)
+        self.copy_claude_launch.setVisible(configured)
+        self.pick_antigravity_log.setVisible(agy)
+        self.clear_antigravity_log.setVisible(agy and read_antigravity_log(self.folder) is not None)
+        details = SOURCE_DETAILS.get(key)
+        if details is None:
+            self.source_notes.setText("")
+            return
+        method, observed, missing, _, action = details
+        reason = SOURCE_HELP.get(source.get("reason"), "")
+        if configured:
+            action = ""
+        self.source_notes.setText("\n".join(filter(None, (
+            method, f"Наблюдается: {observed}.", f"Вне покрытия: {missing}.", reason, action))))
 
     def _change_event_filter(self):
         self._event_until = None
@@ -809,8 +953,9 @@ class NetworkDialog(QDialog):
                     continue
                 entries = agent_events.setdefault(agent, [])
                 if len(entries) < 3:
-                    category = CATEGORIES.get(event.get("category"), "сетевое событие")
-                    entries.append(f'{_local_time(event.get("observed_at"))} · {category}')
+                    category = _category_label(event.get("category", "Сетевое событие"))
+                    source = SOURCE_NAMES.get(event.get("source"), AGENT_NAMES.get(agent, agent))
+                    entries.append(f'{_local_time(event.get("observed_at"))} · {source} · {category}')
             scope = (data.get("diagnostic") or {}).get("internet_scope") or {}
             self.service_status.setText(services_text(active, agent_events, scope.get("agents")))
         data = {key: value for key, value in data.items() if key not in {"_local_names", "_active_local"}}
@@ -828,8 +973,7 @@ class NetworkDialog(QDialog):
         scan = data.get("incident_scan") or {}
         coverage = scan.get("coverage", [])
         self.metrics["sources"].setText(
-            f'{sum(c["status"] in SOURCE_READY for c in coverage)} из {len(coverage)} доступны'
-            if coverage else "Нет сведений"
+            f'С последней записью: {sum(bool(c.get("last")) for c in coverage)}' if coverage else "Нет сведений"
         )
         self.metrics["last"].setText(_local_time(data.get("last_success")))
         self.status.setText({
@@ -847,17 +991,24 @@ class NetworkDialog(QDialog):
             rows.append((AGENT_NAMES[name], agent.get("processes"), _established(v4),
                          _established(v6), v4["remote_scope"]["loopback"] if v4 is not None else None))
         _fill(self.agents, rows)
-        _fill(self.coverage, [
-            (SOURCE_NAMES.get(c["source"], c["source"]), STATUS.get(c["status"], c["status"]),
-             _local_time(c.get("last")), c.get("matched"))
-            for c in coverage
-        ])
-        self.source_notes.setText("\n".join(
-            f'{SOURCE_NAMES.get(c["source"], c["source"])}. {SOURCE_HELP[c["reason"]]}'
-            for c in coverage if c.get("reason") in SOURCE_HELP
-        ))
+        index = self.coverage.currentRow()
+        selection = self._source_rows[index]["source"] if 0 <= index < len(self._source_rows) else "claude_code"
+        self._source_rows = coverage
+        with QSignalBlocker(self.coverage):
+            _fill(self.coverage, [
+                (SOURCE_NAMES.get(c["source"], c["source"]), _source_state(c), _local_time(c.get("last")),
+                 SOURCE_DETAILS.get(c["source"], ("", "", "", "Нет сведений"))[3])
+                for c in coverage
+            ])
+            index = next((i for i, c in enumerate(coverage) if c["source"] == selection), 0)
+            if coverage:
+                self.coverage.selectRow(index)
+        self.coverage.resizeRowsToContents()
+        height = sum(self.coverage.rowHeight(i) for i in range(len(coverage)))
+        self.coverage.setFixedHeight(max(90, self.coverage.horizontalHeader().sizeHint().height() + height + 4))
+        self._show_source_detail(index)
         _fill(self.coverage_summary, [
-            (SOURCE_NAMES.get(c["source"], c["source"]), STATUS.get(c["status"], c["status"])) for c in coverage
+            (SOURCE_NAMES.get(c["source"], c["source"]), _source_state(c)) for c in coverage
         ] or [("Технические журналы", "Нет замеров")])
         for index, source in enumerate(coverage):
             color = {"available": "#72cc8c", "no_events": "#72cc8c", "partial": "#edbf66", "unavailable": "#a8b1c0"}
@@ -902,8 +1053,9 @@ class NetworkDialog(QDialog):
 
     @staticmethod
     def _event_row(item):
-        return (_local_time(item["observed_at"]), AGENT_NAMES.get(item["agent"], item["agent"]),
-                CATEGORIES.get(item["category"], item["category"]), _event_type(item["category"]))
+        agent = AGENT_NAMES.get(item["agent"], item["agent"])
+        return (_local_time(item["observed_at"]), SOURCE_NAMES.get(item.get("source"), agent),
+                _category_label(item["category"]), _event_type(item["category"]))
 
     @staticmethod
     def _event_key(item):
@@ -922,6 +1074,10 @@ class NetworkDialog(QDialog):
         observations = item.get("network_observations", {})
         source = item.get("source", "")
         lines = [f'{SOURCE_NAMES.get(source, source)} · {self._event_row(item)[2]}']
+        for field, label in (("duration_ms", "Длительность, мс"), ("http_status", "Код HTTP"),
+                             ("attempt", "Номер попытки")):
+            if item.get(field) is not None:
+                lines.append(f"{label}: {item[field]}")
         for key, label in (("before", "До события"), ("after", "После события")):
             observed = observations.get(key)
             if not observed:

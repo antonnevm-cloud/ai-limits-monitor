@@ -2,7 +2,7 @@
   <h1><img src="docs/images/cover.svg" width="880" alt="AI Limits Monitor, виджет квот R1"></h1>
   <p>Квоты Claude Code, Codex, Grok Build и Antigravity, аналитика и локальная сетевая диагностика в одном приложении Windows.</p>
   <p><a href="https://github.com/antonnevm-cloud/ai-limits-monitor/releases"><img src="docs/images/download-windows.svg" width="228" height="44" alt="Скачать для Windows"></a></p>
-  <p><sub>Windows 10 и 11 x64 · Версия 3.1.5 · <a href="https://github.com/antonnevm-cloud">by onetone</a></sub></p>
+  <p><sub>Windows 10 и 11 x64 · Версия 3.1.6 · <a href="https://github.com/antonnevm-cloud">by onetone</a></sub></p>
 </div>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 ## Установка
 
-1. В [выпусках проекта](https://github.com/antonnevm-cloud/ai-limits-monitor/releases) скачайте `AI-Limits-Monitor-3.1.5-windows-x64-setup.exe`. Требуется 64-разрядная Windows 10 версии 1809 или новее либо Windows 11.
+1. В [выпусках проекта](https://github.com/antonnevm-cloud/ai-limits-monitor/releases) скачайте `AI-Limits-Monitor-3.1.6-windows-x64-setup.exe`. Требуется 64-разрядная Windows 10 версии 1809 или новее либо Windows 11.
 2. Запустите установщик. Можно выбрать ярлык на рабочем столе и запуск при входе в Windows. Откройте **AI Limits Monitor** из меню "Пуск".
 3. В окне **Подключения и вход** проверьте агентов. Все четыре источника включены сразу, у ненужных снимите флажок. Порядок входа и проверки приведен [ниже](#подключения-и-вход).
 

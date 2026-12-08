@@ -1,8 +1,4 @@
-"""Opt-in passive collection inside the existing monitor lifecycle.
-
-No new network listeners, services or background provider requests. Separate
-database, single writer, bounded retention and stable read-only reports.
-"""
+"""Network collection and optional local Claude Code event reception."""
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
@@ -24,6 +20,7 @@ from .network_incidents import CORRELATION_SECONDS, correlate, incident_report
 from .network_internet import collect_internet
 from .network_pulse import COOLDOWN_MINUTES, WINDOW_MINUTES, Pulse, evaluate, sample_status
 from . import network_system_history
+from . import claude_telemetry
 
 CONFIG_NAME = "network-monitor.json"
 DB_NAME = "network-history.sqlite3"
@@ -33,28 +30,49 @@ HOURLY_DAYS = 365
 INCIDENT_REFRESH_SECONDS = 300
 
 
-def read_config(folder: Path) -> dict:
+def _read_config_file(folder: Path) -> dict:
     try:
         value = json.loads((folder / CONFIG_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         value = None
-    if not isinstance(value, dict):
-        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def read_config(folder: Path) -> dict:
+    value = _read_config_file(folder)
     interval = value.get("interval_seconds", DEFAULT_INTERVAL)
     if type(interval) is not int or not 15 <= interval <= 300:
         interval = DEFAULT_INTERVAL
     return {"enabled": value.get("enabled") is True, "interval_seconds": interval}
 
 
-def write_config(folder: Path, enabled: bool, *, interval_seconds: int | None = None) -> None:
+def read_antigravity_log(folder: Path) -> Path | None:
+    value = _read_config_file(folder).get("antigravity_cli_log")
+    if isinstance(value, str) and value:
+        path = Path(value)
+        if path.is_absolute() and path.suffix.lower() == ".log":
+            return path
+    return None
+
+
+def write_config(folder: Path, enabled: bool, *, interval_seconds: int | None = None,
+                 antigravity_cli_log: str | None = None) -> None:
     # Only invoked explicitly from the UI. Do not rewrite unrelated settings.
     folder.mkdir(parents=True, exist_ok=True)
-    value = read_config(folder)
+    value = {**_read_config_file(folder), **read_config(folder)}
     value["enabled"] = bool(enabled)
     if interval_seconds is not None:
         if type(interval_seconds) is not int or not 15 <= interval_seconds <= 300:
             raise ValueError("invalid network sampling interval")
         value["interval_seconds"] = interval_seconds
+    if antigravity_cli_log is not None:
+        if not antigravity_cli_log:
+            value.pop("antigravity_cli_log", None)
+        else:
+            path = Path(antigravity_cli_log)
+            if not path.is_absolute() or path.suffix.lower() != ".log" or not path.is_file():
+                raise ValueError("invalid Antigravity log path")
+            value["antigravity_cli_log"] = str(path)
     import tempfile
     fd, tmp = tempfile.mkstemp(prefix=".network-monitor-", dir=folder)
     try:
@@ -85,6 +103,7 @@ def _initialize_history(conn: sqlite3.Connection) -> None:
         observed_at TEXT NOT NULL, agent TEXT NOT NULL, source TEXT NOT NULL,
         severity TEXT NOT NULL, category TEXT NOT NULL, occurrences INTEGER NOT NULL,
         PRIMARY KEY(observed_at,agent,source,severity,category))""")
+    claude_telemetry.initialize(conn)
     conn.commit()
 
 
@@ -128,6 +147,8 @@ def store_retained(folder: Path, sample: dict, *, now: datetime | None = None,
                          ((now - timedelta(days=HOURLY_DAYS)).isoformat(timespec="seconds"),))
             conn.execute("DELETE FROM network_incidents WHERE observed_at < ?",
                          (_iso(now - timedelta(days=RAW_DAYS)),))
+            conn.execute("DELETE FROM claude_code_events WHERE observed_at < ?",
+                         ((now - timedelta(days=RAW_DAYS)).isoformat(timespec="microseconds"),))
 
 
 def retain_incidents(folder: Path, evidence: dict) -> None:
@@ -169,13 +190,32 @@ def _writer_lock(folder: Path):
             msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def _read_scan(folder: Path) -> dict | None:
+def _read_scan(folder: Path, now: datetime, config: dict) -> dict | None:
     try:
         raw = (folder / "network-incidents-status.json").read_text(encoding="utf-8")
         value = json.loads(raw)
-        return value if isinstance(value, dict) else None
+        scan = value if isinstance(value, dict) else None
     except (OSError, ValueError):
+        scan = None
+    if scan is None and not config["enabled"]:
         return None
+    row = claude_telemetry.read_coverage(folder, now, timedelta(seconds=config["interval_seconds"] * 3))
+    if not config["enabled"]:
+        row.update(status="disabled", reason="disabled_in_settings")
+    scan = scan or {}
+    coverage = [source for source in scan.get("coverage", []) if source.get("source") != claude_telemetry.SOURCE]
+    return {**scan, "coverage": [*coverage, row]}
+
+
+def _incident_rows(conn, *, alerts=False):
+    query = "SELECT *, NULL AS duration_ms, NULL AS http_status, NULL AS attempt FROM network_incidents"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='claude_code_events'").fetchone():
+        query += (" UNION ALL SELECT observed_at, 'claude', 'claude_code', "
+                  "CASE category WHEN 'request_ok' THEN 'info' ELSE 'error' END, "
+                  "category, 1, duration_ms, http_status, attempt FROM claude_code_events")
+        if alerts:
+            query += " WHERE category NOT IN ('request_ok','request_error','retries_exhausted','http_error')"
+    return query
 
 
 def _diagnostic(conn, config, latest, scan, now, system=None, *, folder=None):
@@ -186,8 +226,8 @@ def _diagnostic(conn, config, latest, scan, now, system=None, *, folder=None):
         events = [
             {"observed_at": observed, "agent": agent, "category": category}
             for observed, agent, category in conn.execute(
-                """SELECT observed_at,agent,category FROM network_incidents
-                   WHERE observed_at>=? AND observed_at<=? ORDER BY observed_at DESC LIMIT 2000""",
+                f"""SELECT observed_at,agent,category FROM ({_incident_rows(conn, alerts=True)})
+                    WHERE observed_at>=? AND observed_at<=? ORDER BY observed_at DESC LIMIT 2000""",
                 (since, _iso(now)),
             )
         ]
@@ -232,7 +272,7 @@ def read_pulse(folder: Path, *, now: datetime | None = None) -> Pulse:
             _verify_db(conn, create=False)
             row = conn.execute("SELECT payload FROM samples ORDER BY id DESC LIMIT 1").fetchone()
             latest = json.loads(row[0]) if row else None
-            return _diagnostic(conn, config, latest, _read_scan(folder), now, folder=folder)
+            return _diagnostic(conn, config, latest, _read_scan(folder, now, config), now, folder=folder)
     except (OSError, sqlite3.Error, ValueError, zlib.error):
         return Pulse("gray", "read_error", origin="sources", collector_status="read_error",
                      evaluated_at=now.isoformat())
@@ -254,6 +294,7 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
               "event_count": 0,
               "incident_scan": None, "system": None, "interpretation": "TCP observations, not provider availability"}
     if not path.is_file():
+        result["incident_scan"] = _read_scan(folder, now or datetime.now(timezone.utc), config)
         result["diagnostic"] = _pulse_payload(read_pulse(folder, now=now))
         return result
     now = now or datetime.now(timezone.utc)
@@ -281,11 +322,12 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
                     conditions.append(f"{field}=?")
                     values.append(value)
             where = " AND ".join(conditions)
+            events_query = _incident_rows(conn)
             result["event_count"] = conn.execute(
-                f"SELECT coalesce(sum(occurrences), 0) FROM network_incidents WHERE {where}", values
+                f"SELECT coalesce(sum(occurrences), 0) FROM ({events_query}) WHERE {where}", values
             ).fetchone()[0]
             result["incidents"] = [dict(r) for r in conn.execute(
-                f"SELECT * FROM network_incidents WHERE {where} ORDER BY observed_at DESC LIMIT ?",
+                f"SELECT * FROM ({events_query}) WHERE {where} ORDER BY observed_at DESC LIMIT ?",
                 (*values, incident_limit))]
             # Associate only nearby observations, not entire days of snapshots.
             for index, event in enumerate(result["incidents"]):
@@ -301,7 +343,7 @@ def history(folder: Path, *, hours: int = 24, incident_limit: int = 100,
                     if observation is not None:
                         nearby.append(json.loads(observation[0]))
                 result["incidents"][index] = correlate([event], nearby)[0]
-            result["incident_scan"] = _read_scan(folder)
+            result["incident_scan"] = _read_scan(folder, now, config)
             if include_system:
                 result["system"] = network_system_history.report(
                     conn, now=now, hours=system_hours or hours, archived=archived_system,
@@ -354,15 +396,17 @@ class NetworkCollector:
                 if not acquired:
                     return
                 active = ActiveWorker(self.folder)
+                receiver = claude_telemetry.Receiver(self.folder, self.folder / DB_NAME)
                 active.start()
                 try:
-                    self._collect(active)
+                    self._collect(active, receiver)
                 finally:
+                    receiver.stop()
                     active.finish()
         except OSError as exc:
             self._last_error = type(exc).__name__
 
-    def _collect(self, active) -> None:
+    def _collect(self, active, receiver) -> None:
         next_incidents = 0.0
         key = None
         while not self._stop.is_set():
@@ -379,10 +423,18 @@ class NetworkCollector:
                     system = (self._system_fn or system_sample)(key)
                 active.set_route((system.get("scope") or {}).get("diagnostic_signature"))
                 store_retained(self.folder, sample, system=system, interval=config["interval_seconds"])
+                receiver_state = receiver.sync()
+                try:
+                    claude_telemetry.publish_coverage(
+                        self.folder, receiver.coverage(receiver_state, datetime.now(timezone.utc)))
+                except OSError:
+                    pass  # Status publication must not interrupt the network sample or log scan.
                 if time.monotonic() >= next_incidents:
                     next_incidents = time.monotonic() + INCIDENT_REFRESH_SECONDS
                     # Scan only the latest hour; overlap covers restarts and pauses.
-                    evidence = self._incident_fn(hours=1, db=self.folder / DB_NAME, limit=200)
+                    extra_log = read_antigravity_log(self.folder)
+                    options = {"antigravity_log": extra_log} if extra_log else {}
+                    evidence = self._incident_fn(hours=1, db=self.folder / DB_NAME, limit=200, **options)
                     retain_incidents(self.folder, evidence)
                     status = {key: evidence[key] for key in
                               ("since", "until", "coverage", "matched_events", "details_truncated")}
