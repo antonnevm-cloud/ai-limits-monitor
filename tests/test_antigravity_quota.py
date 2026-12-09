@@ -63,6 +63,26 @@ def test_native_reads_public_report_and_preserves_zero_and_unknown_reset(monkeyp
     assert snap.window("ag-group:claude-gpt:weekly").resets_at is None
 
 
+def test_quota_polling_disables_agy_auto_update_only_for_its_children(monkeypatch, tmp_path):
+    # Фоновый процесс обновления agy открывал окно терминала при каждом опросе квоты.
+    monkeypatch.delenv("AGY_CLI_DISABLE_AUTO_UPDATE", raising=False)
+    monkeypatch.setenv("AI_LIMITS_TEST_MARKER", "kept")
+    environments = []
+
+    def run(args, **options):
+        environments.append(options["env"])
+        value = b"1.5.27" if args[1:] == ["--version"] else json.dumps(native_report()).encode()
+        return subprocess.CompletedProcess(args, 0, value, b"")
+
+    monkeypatch.setattr(ag, "run_hidden", run)
+    assert ag._native_usage(tmp_path / "agy").has_data()
+    assert len(environments) == 2
+    for env in environments:
+        assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+        assert env["AI_LIMITS_TEST_MARKER"] == "kept"
+    assert "AGY_CLI_DISABLE_AUTO_UPDATE" not in os.environ
+
+
 @pytest.mark.parametrize("version", [b"1.1.10", b"1.1.11-rc1", b"unknown", b"failed: using 1.8.0"])
 def test_unsupported_version_never_sends_print(monkeypatch, tmp_path, version):
     calls = []

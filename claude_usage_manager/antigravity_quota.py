@@ -134,6 +134,16 @@ def _snapshot(source: str, buckets: dict, observed: dt.datetime, now: dt.datetim
 
 _MODEL_TURN_PAUSE = 30 * 60
 _paused_until = 0.0
+# Опрос квоты не запускает автообновление agy. Фоновый процесс обновления не наследует
+# скрытую консоль, его дочерний agy получает свою, и Windows показывает окно терминала.
+# Клиент обновляется при обычных запусках владельца.
+_NO_AUTO_UPDATE = {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+
+
+def _usage_environment() -> dict[str, str]:
+    env = provider_settings.provider_environment("antigravity")
+    env.update(_NO_AUTO_UPDATE)
+    return env
 
 
 def _native_usage(executable: Path, now: dt.datetime | None = None) -> QuotaSnapshot:
@@ -144,7 +154,7 @@ def _native_usage(executable: Path, now: dt.datetime | None = None) -> QuotaSnap
                         "Опрос приостановлен на 30 минут, чтобы не расходовать квоту.")
         return result
     options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                   cwd=client_workdir(), env=provider_settings.provider_environment("antigravity"))
+                   cwd=client_workdir(), env=_usage_environment())
     try:
         version = run_hidden([str(executable), "--version"], timeout=5, **options)
         matched = re.fullmatch(rb"v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})", version.stdout.strip())
