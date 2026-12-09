@@ -2,7 +2,7 @@
   <h1><img src="docs/images/cover.svg" width="880" alt="AI Limits Monitor, виджет квот R1"></h1>
   <p>Квоты Claude Code, Codex, Grok Build и Antigravity, аналитика и локальная сетевая диагностика в одном приложении Windows.</p>
   <p><a href="https://github.com/antonnevm-cloud/ai-limits-monitor/releases"><img src="docs/images/download-windows.svg" width="228" height="44" alt="Скачать для Windows"></a></p>
-  <p><sub>Windows 10 и 11 x64 · Версия 3.1.7 · <a href="https://github.com/antonnevm-cloud">by onetone</a></sub></p>
+  <p><sub>Windows 10 и 11 x64 · Версия 3.1.8 · <a href="https://github.com/antonnevm-cloud">by onetone</a></sub></p>
 </div>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 ## Установка
 
-1. В [выпусках проекта](https://github.com/antonnevm-cloud/ai-limits-monitor/releases) скачайте `AI-Limits-Monitor-3.1.7-windows-x64-setup.exe`. Требуется 64-разрядная Windows 10 версии 1809 или новее либо Windows 11.
+1. В [выпусках проекта](https://github.com/antonnevm-cloud/ai-limits-monitor/releases) скачайте `AI-Limits-Monitor-3.1.8-windows-x64-setup.exe`. Требуется 64-разрядная Windows 10 версии 1809 или новее либо Windows 11.
 2. Запустите установщик. Можно выбрать ярлык на рабочем столе и запуск при входе в Windows. Откройте **AI Limits Monitor** из меню "Пуск".
 3. В окне **Подключения и вход** проверьте агентов. Все четыре источника включены сразу, у ненужных снимите флажок. Порядок входа и проверки приведен [ниже](#подключения-и-вход).
 
@@ -144,7 +144,7 @@
 
 <img src="docs/images/elements/connections/agy-program.png" width="704" alt="Поле Программа agy и кнопка Выбрать">
 
-**Программа agy** указывает на `agy.exe`. В стандартном профиле монитор читает группы квот из отчета `/usage`. Для этого нужна стабильная версия `agy` 1.1.11 или новее. Опрос квоты запускает `agy` без автообновления, клиент обновляется при обычной работе с ним.
+**Программа agy** указывает на `agy.exe`. В стандартном профиле монитор читает группы квот из отчета `/usage`. Для этого нужна стабильная версия `agy` 1.1.11 или новее. Опрос квоты запускает `agy` без автообновления и в отдельном служебном каталоге без ваших MCP-серверов, плагинов и хуков. Клиент обновляется при обычной работе с ним, вход берется из хранилища учетных данных Windows.
 
 <img src="docs/images/elements/connections/agy-history.png" width="704" alt="Поле Каталог истории и кнопка Выбрать">
 

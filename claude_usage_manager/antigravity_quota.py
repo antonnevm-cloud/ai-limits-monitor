@@ -146,6 +146,18 @@ def _usage_environment() -> dict[str, str]:
     return env
 
 
+def _usage_home() -> Path:
+    """Отдельный каталог agy для служебной команды /usage.
+
+    В режиме --print agy ждет запуска всех MCP-серверов из конфига и плагинов своего каталога.
+    В каталоге монитора их нет, поэтому опрос квоты не поднимает серверы владельца.
+    Вход agy хранится в системном хранилище учетных данных и от каталога не зависит.
+    """
+    path = data_dir() / "agy-usage-home"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
 def _native_usage(executable: Path, now: dt.datetime | None = None) -> QuotaSnapshot:
     global _paused_until
     result = QuotaSnapshot(provider="antigravity", source=CLI_SOURCE)
@@ -162,7 +174,8 @@ def _native_usage(executable: Path, now: dt.datetime | None = None) -> QuotaSnap
         if version.returncode or not matched or tuple(map(int, matched.groups())) < (1, 1, 11):
             result.error = "Для чтения /usage нужна стабильная версия agy 1.1.11 или новее."
             return result
-        report = run_hidden([str(executable), "--print", "/usage", "--output-format", "json"], timeout=15, **options)
+        report = run_hidden([str(executable), f"--gemini_dir={_usage_home()}", "--print", "/usage",
+                             "--output-format", "json"], timeout=15, **options)
         if report.returncode:
             result.error = "agy не вернул квоту. Проверь вход в Antigravity."
             return result

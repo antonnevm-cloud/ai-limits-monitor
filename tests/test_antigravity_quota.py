@@ -12,6 +12,7 @@ import pytest
 from claude_usage_manager import antigravity_quota as ag
 from claude_usage_manager import provider_settings as settings
 from claude_usage_manager import statusline_command as commands
+from claude_usage_manager.utils import data_dir
 
 
 NOW = dt.datetime(2026, 11, 26, 12, tzinfo=dt.timezone.utc)
@@ -53,7 +54,8 @@ def test_native_reads_public_report_and_preserves_zero_and_unknown_reset(monkeyp
 
     monkeypatch.setattr(ag, "run_hidden", run)
     snap = ag.fetch_antigravity_quota()
-    assert calls == [[str(exe), "--version"], [str(exe), "--print", "/usage", "--output-format", "json"]]
+    home = f"--gemini_dir={data_dir() / 'agy-usage-home'}"
+    assert calls == [[str(exe), "--version"], [str(exe), home, "--print", "/usage", "--output-format", "json"]]
     assert snap.source == ag.CLI_SOURCE and not snap.error and not snap.fallback_source
     assert snap.updated_at == NOW and snap.weekly == 75 and snap.five_hour == 100
     assert snap.weekly_resets_at == RESET and snap.five_hour_resets_at == NOW + dt.timedelta(minutes=1)
@@ -81,6 +83,26 @@ def test_quota_polling_disables_agy_auto_update_only_for_its_children(monkeypatc
         assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
         assert env["AI_LIMITS_TEST_MARKER"] == "kept"
     assert "AGY_CLI_DISABLE_AUTO_UPDATE" not in os.environ
+
+
+def test_usage_runs_agy_in_monitor_home_without_owner_mcp_servers(monkeypatch, tmp_path):
+    # В режиме --print agy ждал запуска всех MCP-серверов из каталога владельца при каждом опросе.
+    owner = tmp_path / "owner-home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: owner))
+    calls = []
+
+    def run(args, **options):
+        calls.append(args[1:])
+        value = b"1.5.27" if args[1:] == ["--version"] else json.dumps(native_report()).encode()
+        return subprocess.CompletedProcess(args, 0, value, b"")
+
+    monkeypatch.setattr(ag, "run_hidden", run)
+    assert ag._native_usage(tmp_path / "agy").has_data()
+    home = data_dir() / "agy-usage-home"
+    assert calls == [["--version"], [f"--gemini_dir={home}", "--print", "/usage", "--output-format", "json"]]
+    assert home.is_dir() and home.is_absolute()
+    assert not list(home.iterdir())
+    assert not owner.exists()
 
 
 @pytest.mark.parametrize("version", [b"1.1.10", b"1.1.11-rc1", b"unknown", b"failed: using 1.8.0"])
